@@ -1,0 +1,58 @@
+{
+  "account_name": "",
+  "temp_tab_name": "~price 1 mirror",
+  "league": "auto",
+  "divine_to_chaos_ratio": 120.0,
+  "user_agent": "WaystoneOracle/2.0.0 (contact: local-desktop-tool)",
+  "clipboard_watcher_enabled": true,
+  "start_with_windows": false,
+  "background_anchor_warmer_enabled": true,
+  "anchor_ttl_minutes": 60,
+  "listing_ttl_minutes": 120,
+  "warmer_interval_seconds": 300,
+  "max_auto_searches_per_scan": 6,
+  "max_auto_live_per_scan": 3,
+  "metadata_cache_hours": 24,
+  "stash": {
+    "grid_type": "24x24",
+    "x": 16,
+    "y": 160,
+    "width": 632,
+    "height": 632
+  },
+  "thresholds": {
+    "max_res_brick_max": -6,
+    "tier_gray_max_chaos": 1.0,
+    "tier_blue_max_chaos": 8.0,
+    "tier_gold_min_chaos": 18.0,
+    "min_distinct_sellers": 3,
+    "anchor_mono_stats": {
+      "monster_effectiveness": 45,
+      "item_rarity": 55,
+      "monster_rarity": 65,
+      "pack_size": 35,
+      "waystone_drop_chance": 140
+    },
+    "floor_stats": {
+      "item_rarity": 30,
+      "pack_size": 20,
+      "monster_rarity": 35,
+      "monster_effectiveness": 25,
+      "waystone_drop_chance": 80
+    },
+    "peak_stats": {
+      "monster_effectiveness": 50,
+      "item_rarity": 60,
+      "monster_rarity": 75,
+      "pack_size": 40,
+      "waystone_drop_chance": 150
+    },
+    "t16_high_stats": {
+      "monster_effectiveness": 35,
+      "item_rarity": 45,
+      "monster_rarity": 55,
+      "pack_size": 30,
+      "waystone_drop_chance": 120
+    }
+  }
+}

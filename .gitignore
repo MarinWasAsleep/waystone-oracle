@@ -1,0 +1,19 @@
+# Local user configuration & runtime caches (never commit personal account / DB / logs)
+config.json
+cache/
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Compiled Windows launcher binary
+*.exe
+*.ico
