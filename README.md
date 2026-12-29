@@ -17,6 +17,19 @@ Assistant desktop léger pour **trier et estimer rapidement les Waystones T15/T1
 - **Veille Discord** : mode extension navigateur sans bot (pont local) ou mode bot avec token.
 - **Mise à jour GitHub intégrée** : bouton `↻ MAJ`, vérification au démarrage, sauvegarde et rollback.
 - **Diagnostics** : panneau « Statut des IP » dans l'application et outil CLI de test des routes.
+- **Guide de démarrage** : assistant en 5 étapes au premier lancement, consultable à tout moment via Paramètres → Maintenance → « Revoir le guide ».
+
+## Guide de démarrage (premier lancement)
+
+Au premier lancement (hors mode `--minimized`), l'application affiche un dialogue sombre **720×560** (non minimisé) qui présente le fonctionnement de l'outil en **5 étapes** :
+
+1. **Bienvenue** : tri/pricing des Waystones T15/T16 avant l'Ange, aucun suivi de ventes, lecture seule conforme aux ToS, et présentation des notions de palier, fourchette et confiance.
+2. **Configuration** : renseigner le compte PoE 2, les onglets, utiliser « Détecter mes onglets » et déclarer éventuellement les IP externes.
+3. **Analyse** : « Analyser l'onglet » ou « Tout analyser », cache persistant, passe locale puis recherches live (12 par onglet par défaut), avec toutes les stats exactes ainsi que le tier, la rareté, la corruption et les revives.
+4. **Lecture des résultats** : paliers Gris `< 1c`, Bleu `1–10c`, Vert `> 10c – < 20c`, Or `≥ 20c` ; niveaux de confiance Fiable / À confirmer / Peu fiable ; boutons « Pourquoi ce prix », « Vérifier ce waystone en live » et « Ouvrir sur trade2 ».
+5. **Overlays et raccourcis** : overlay stash `12x12` ou `24x24`, `Ctrl+C` avec toast, survol d'inventaire Windows uniquement, bouton « ↻ MAJ », et rappel de la réouverture du guide via Paramètres → Maintenance → « Revoir le guide ».
+
+Navigation : boutons **« Passer »**, **« Précédent »**, **« Suivant »** puis **« Commencer »** ; `Échap` ou la fermeture de la fenêtre (`X`) équivaut à passer. À la fin (ou au passage), la clé `guide_onboarding_completed` passe à `true` et la configuration est sauvegardée. Si nécessaire, l'**assistant optionnel « IP externes »** s'enchaîne ensuite pour configurer les proxys (mémorisé séparément par `onboarding_completed`). Le guide peut être rouvert à tout moment via **Paramètres → Maintenance → « Revoir le guide »**.
 
 ## Paliers de prix
 
@@ -149,7 +162,7 @@ Le limiteur lit dynamiquement les en-têtes `X-Rate-Limit-Rules`, `X-Rate-Limit-
 - **429 sans boucle de retry** : un `429` bloque la route pour toutes les politiques, lit `Retry-After` (secondes ou date HTTP) ; s'il est absent/invalide, cooldown conservateur de `600 s + 2 s`. Un `Retry-After: 0` valide conserve une petite grâce anti-boucle de 0,5 s. La requête ne réessaie jamais la même route bloquée : elle bascule sur une autre route disponible, sinon remonte l'erreur.
 - **Pacing global** : `global_min_spacing_seconds` (défaut 0,5 s) espace toutes les requêtes HTTP réelles, tous threads et toutes routes confondus, pour éviter les rafales multi-IP.
 - **Pool de sorties (`multi_ip_enabled`, désactivé par défaut)** : chaque route a son propre limiteur et son fichier d'état `cache/rate_limit_state_<id>.json` (la route `direct` garde `cache/rate_limit_state.json`). Un `id` représente une IP de sortie stable : changer d'IP derrière le même `id` conserve les compteurs ; utilisez un nouvel `id` pour repartir de zéro.
-- **Proxies** : HTTP/HTTPS uniquement (`urllib` stdlib ne gère pas SOCKS). Formats acceptés : `http://user:pass@host:port`, `https://…`, `user:pass@host:port`, `host:port:user:pass`, `host:port`, `host:port@user:pass`, IPv6 `[addr]:port` ; `host:port` sans schéma est préfixé en `http://`. Une ligne texte simple crée `route-1`, `route-2`, … Le gestionnaire « ＋ IP externes » et l'onboarding au premier lancement parsent, masquent les mots de passe et reconstruisent le pool à chaud. Les identifiants sont stockés en clair dans `config.json`.
+- **Proxies** : HTTP/HTTPS uniquement (`urllib` stdlib ne gère pas SOCKS). Formats acceptés : `http://user:pass@host:port`, `https://…`, `user:pass@host:port`, `host:port:user:pass`, `host:port`, `host:port@user:pass`, IPv6 `[addr]:port` ; `host:port` sans schéma est préfixé en `http://`. Une ligne texte simple crée `route-1`, `route-2`, … Le gestionnaire « ＋ IP externes » et l'assistant optionnel « IP externes » du premier lancement parsent, masquent les mots de passe et reconstruisent le pool à chaud. Les identifiants sont stockés en clair dans `config.json`.
 - **Priorité (`priority`, plus petit = préféré)** : seules les routes de la meilleure priorité sont utilisées tant que leur attente reste ≤ `fallback_max_wait_seconds` (défaut 10 s) ; les priorités inférieures (ex. `direct` avec `priority: 10`) servent de secours. Les routes parallèles n'utilisent pas `direct` tant qu'une route préférée répond ; le préchauffage de cache n'utilise jamais `direct`.
 - **Sticky (`multi_ip_sticky: true`)** : le `/search` et son `/fetch` restent sur la même route ; la route épinglée n'est abandonnée que si son attente dépasse celle d'une autre route de plus de `sticky_max_wait_seconds` (défaut 1,5 s). `false` laisse chaque requête choisir la route la moins chargée.
 - **Parallélisme (`multi_ip_parallel: true`, défaut)** : les vagues de requêtes de prix et les lots `/fetch` du scan stash partent en parallèle, une requête par route préférée, sans consommer plus de recherches.
@@ -189,7 +202,7 @@ Exemple de configuration :
 
 ## Mise à jour GitHub
 
-- Version locale : fichier `VERSION` à la racine et `waystone_oracle/__init__.__version__` (actuellement **1.1.0**). Les deux doivent être incrémentés ensemble.
+- Version locale : fichier `VERSION` à la racine et `waystone_oracle/__init__.__version__` (actuellement **1.2.0**). Les deux doivent être incrémentés ensemble.
 - Bouton **`↻ MAJ`** dans la barre principale ; vérification automatique au démarrage si `check_updates_on_startup` est vrai (défaut), ~4 s après le lancement.
 - Dépôt configurable via `update_repo` (défaut `MarinWasAsleep/waystone-oracle`, format `owner/name` validé).
 - Vérification : lecture de `https://raw.githubusercontent.com/<repo>/main/VERSION` et comparaison numérique avec la version locale.
@@ -276,7 +289,7 @@ Le script `launcher/waystone-oracle.sh` résout `APP_DIR` depuis son propre empl
 | `exact_search_min_chaos`, `sell_threshold_chaos`, `max_auto_live_per_scan` | Réglages historiques/compatibilité : seuil d'ancienne recherche exacte (10), seuil de vente/masquage overlay (0), ancienne limite live (3). Le budget live actuel est `max_auto_searches_per_scan`. |
 | `live_check_fetch_ids`, `live_check_max_wait_seconds`, `live_check_allow_direct_fallback`, `comparables_fetch_ids` | Vérification live/Ctrl+C : 10 IDs fetch, attente max 2 s, secours `direct` autorisé (true) ; IDs fetch des recherches standard (10). |
 | `inventory_live_initial_batch`, `inventory_live_followup_batch`, `inventory_live_followup_delay_seconds` | Affinage live de l'inventaire (Windows) : 12, 3, 60 s. |
-| `onboarding_completed` | Onboarding IP externes déjà vu (false). |
+| `guide_onboarding_completed`, `onboarding_completed` | Suivi de l'onboarding : `guide_onboarding_completed` (false) = guide de démarrage en 5 étapes déjà vu ; `onboarding_completed` (false) = assistant optionnel « IP externes » déjà vu. Deux clés distinctes : terminer le guide n'empêche pas l'enchaînement sur l'assistant IP externes s'il est requis. |
 | `check_updates_on_startup`, `update_repo` | Vérification auto des mises à jour (true) et dépôt GitHub (`MarinWasAsleep/waystone-oracle`). |
 | `stash_scan_min_tier`, `stash_scan_use_all_routes`, `stash_max_partition_searches` | Filtre serveur tier min (15, `0` désactive), scan stash sur toutes les routes y compris `direct` (true), plafond de recherches de partition (150). |
 | `local_gold_max_lower_ratio`, `local_near_floor_max_chaos` | Garde-fous de confiance : rejet d'un GOLD local > 4× borne basse (4,0) et T15 bas mono-devise ≤ 2c non Fiable sans quote site récente (2,0). |

@@ -641,6 +641,85 @@ def should_show_onboarding(
         return False
 
 
+ONBOARDING_GUIDE_STEPS: tuple[tuple[str, str], ...] = (
+    (
+        "Bienvenue dans WaystoneOracle",
+        (
+            "WaystoneOracle sert à trier et estimer les Waystones T15/T16 Corrupted "
+            "avant de les vendre via Ange (Merchant's Tab) — aucun suivi de ventes "
+            "n'est effectué.\n\n"
+            "L'application est 100 % lecture seule et conforme aux ToS : aucun clic "
+            "ni aucune touche n'est envoyé au jeu.\n\n"
+            "Chaque prix combine un palier, une fourchette et un niveau de confiance."
+        ),
+    ),
+    (
+        "1 · Configurer votre compte et vos onglets",
+        (
+            "Ouvrez ⚙ Paramètres pour renseigner votre nom de compte PoE 2 "
+            "(ex. Pseudo#1234), l'onglet cible (ex. ~price 1 mirror) et les onglets "
+            "à surveiller.\n\n"
+            "Le bouton « Détecter mes onglets » retrouve automatiquement vos onglets "
+            "de stash.\n\n"
+            "Les IP externes sont optionnelles : le mode direct fonctionne seul, et "
+            "vous pourrez en ajouter plus tard via « ＋ IP externes »."
+        ),
+    ),
+    (
+        "2 · Analyser vos Waystones",
+        (
+            "Cliquez sur « Analyser l'onglet » pour l'onglet actif, ou sur "
+            "« Tout analyser » pour parcourir séquentiellement tous les onglets "
+            "configurés.\n\n"
+            "Le scan met les items en cache persistant ; les passes suivantes font "
+            "une passe locale instantanée puis des recherches live ciblées (budget "
+            "par défaut : 12 par onglet).\n\n"
+            "Chaque recherche live applique toutes les stats présentes (Item Rarity, "
+            "Pack Size, Monster Rarity, Monster Effectiveness, Waystone Drop Chance) "
+            "ainsi que le tier, la rareté, la corruption et les revives."
+        ),
+    ),
+    (
+        "3 · Lire les prix et la confiance",
+        (
+            "Paliers : Gris < 1c (ou tier ≤ 14), Bleu 1–10c, Vert > 10c – < 20c, "
+            "Or ≥ 20c.\n\n"
+            "Niveaux de confiance : Fiable, À confirmer, Peu fiable — avec une "
+            "fourchette et le détail « Pourquoi ce prix ».\n\n"
+            "Un prix Peu fiable (badge « ? » / pointillés) mérite une vérification "
+            "live : utilisez « Vérifier ce waystone en live » ou « Ouvrir sur trade2 » "
+            "(même requête que l'estimation)."
+        ),
+    ),
+    (
+        "4 · Overlay, Ctrl+C et mises à jour",
+        (
+            "Calibrez l'overlay stash (grille 12x12 ou 24x24) : cadres, pastilles et "
+            "en-tête d'onglets sont click-through (Windows ou Linux X11/XWayland).\n\n"
+            "En jeu, Ctrl+C copie une waystone avancée → toast + vérification live. "
+            "Le survol d'inventaire automatique est réservé à Windows (désactivé sous "
+            "Linux).\n\n"
+            "Le bouton « ↻ MAJ » installe les mises à jour GitHub. Ce guide est "
+            "rouvrable via Paramètres → Maintenance → « Revoir le guide »."
+        ),
+    ),
+)
+
+
+def should_show_guide_onboarding(
+    config: dict[str, Any], start_minimized: bool, closing: bool
+) -> bool:
+    """True when a first-run user should see the getting-started guide."""
+    if start_minimized or closing:
+        return False
+    try:
+        if not isinstance(config, dict):
+            return True
+        return not bool(config.get("guide_onboarding_completed", False))
+    except Exception:
+        return True
+
+
 def _plural(count: int, singular: str, plural: str | None = None) -> str:
     return singular if count == 1 else (plural or f"{singular}s")
 
@@ -2482,6 +2561,14 @@ class WaystoneOracleApp:
         self._diagnostics_window: tk.Toplevel | None = None
         self._onboarding_window: tk.Toplevel | None = None
         self._onboarding_after_id: Any = None
+        self._guide_window: tk.Toplevel | None = None
+        self._guide_after_id: Any = None
+        self._guide_step_index = 0
+        self._guide_step_var: tk.StringVar | None = None
+        self._guide_title_var: tk.StringVar | None = None
+        self._guide_body_var: tk.StringVar | None = None
+        self._guide_prev_btn: tk.Button | None = None
+        self._guide_next_btn: tk.Button | None = None
         self._proxy_manager_window: tk.Toplevel | None = None
         self._proxy_manager_dialog: ProxyManagerDialog | None = None
         self._settings_tabs_list: tk.Listbox | None = None
@@ -2597,8 +2684,13 @@ class WaystoneOracleApp:
         self._rates_after_id = self.root.after(1500, self._start_rates_refresh)
         # Live per-IP rate-limit status panel refresh
         self._routes_after_id = self.root.after(1000, self._tick_routes_status)
-        # First-run external IP onboarding (only when not minimized and not closing)
-        if should_show_onboarding(self.config, start_minimized, self._closing):
+        # First-run getting-started guide, then optional external IP onboarding
+        # (only when not minimized and not closing).
+        if should_show_guide_onboarding(self.config, start_minimized, self._closing):
+            self._guide_after_id = self.root.after(
+                ONBOARDING_DELAY_MS, self._maybe_show_guide_onboarding
+            )
+        elif should_show_onboarding(self.config, start_minimized, self._closing):
             self._onboarding_after_id = self.root.after(
                 ONBOARDING_DELAY_MS, self._maybe_show_onboarding
             )
@@ -3086,6 +3178,283 @@ class WaystoneOracleApp:
         self._onboarding_text = None
         self._onboarding_status_label = None
         self._onboarding_status_var = None
+        if win is not None:
+            try:
+                win.grab_release()
+            except tk.TclError:
+                pass
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+
+    def _maybe_show_guide_onboarding(self) -> None:
+        self._guide_after_id = None
+        if not should_show_guide_onboarding(
+            self.config, False, bool(getattr(self, "_closing", False))
+        ):
+            return
+        win = getattr(self, "_guide_window", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+                    try:
+                        win.focus_set()
+                    except tk.TclError:
+                        pass
+                    return
+            except tk.TclError:
+                pass
+            self._guide_window = None
+        self._open_guide_onboarding()
+
+    def _open_guide_onboarding(self, start_index: int = 0) -> None:
+        existing = getattr(self, "_guide_window", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    try:
+                        existing.grab_set()
+                    except tk.TclError:
+                        pass
+                    self._guide_show_step(start_index)
+                    return
+            except tk.TclError:
+                pass
+            self._guide_window = None
+
+        width, height = 720, 560
+        win = tk.Toplevel(self.root)
+        self._guide_window = win
+        win.title("Guide de démarrage — WaystoneOracle")
+        win.configure(bg="#111827")
+        win.geometry(f"{width}x{height}")
+        win.minsize(620, 480)
+        win.transient(self.root)
+        win.protocol("WM_DELETE_WINDOW", self._guide_skip)
+        win.bind("<Escape>", lambda _e: self._guide_skip())
+
+        self._guide_step_var = tk.StringVar(value="")
+        self._guide_title_var = tk.StringVar(value="")
+        self._guide_body_var = tk.StringVar(value="")
+
+        body = tk.Frame(win, bg="#111827", padx=22, pady=18)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        header = tk.Frame(body, bg="#111827")
+        header.pack(fill=tk.X, pady=(0, 4))
+        tk.Label(
+            header,
+            text="Guide de démarrage",
+            bg="#111827",
+            fg="#F59E0B",
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        ).pack(side=tk.LEFT)
+        tk.Label(
+            header,
+            textvariable=self._guide_step_var,
+            bg="#111827",
+            fg="#94A3B8",
+            font=("Segoe UI", 9),
+            anchor="e",
+        ).pack(side=tk.RIGHT)
+
+        tk.Label(
+            body,
+            textvariable=self._guide_title_var,
+            bg="#111827",
+            fg="#F8FAFC",
+            font=("Segoe UI", 15, "bold"),
+            wraplength=660,
+            justify=tk.LEFT,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(6, 12))
+
+        tk.Label(
+            body,
+            textvariable=self._guide_body_var,
+            bg="#111827",
+            fg="#CBD5E1",
+            font=("Segoe UI", 10),
+            wraplength=660,
+            justify=tk.LEFT,
+            anchor="nw",
+        ).pack(fill=tk.BOTH, expand=True)
+
+        buttons = tk.Frame(body, bg="#111827")
+        buttons.pack(fill=tk.X, pady=(12, 0))
+        tk.Button(
+            buttons,
+            text="Passer",
+            bg="#1E293B",
+            fg="#CBD5E1",
+            relief=tk.FLAT,
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+            command=self._guide_skip,
+        ).pack(side=tk.LEFT)
+        self._guide_next_btn = tk.Button(
+            buttons,
+            text="Suivant",
+            bg="#F59E0B",
+            fg="#111827",
+            relief=tk.FLAT,
+            padx=14,
+            pady=6,
+            font=("Segoe UI", 10, "bold"),
+            cursor="hand2",
+            command=self._guide_next,
+        )
+        self._guide_next_btn.pack(side=tk.RIGHT)
+        self._guide_prev_btn = tk.Button(
+            buttons,
+            text="Précédent",
+            bg="#334155",
+            fg="#F8FAFC",
+            relief=tk.FLAT,
+            padx=12,
+            pady=6,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+            command=self._guide_previous,
+        )
+        self._guide_prev_btn.pack(side=tk.RIGHT, padx=(0, 8))
+
+        center_toplevel_over_root(win, self.root, width, height)
+        try:
+            win.grab_set()
+        except tk.TclError:
+            pass
+        try:
+            win.lift()
+        except tk.TclError:
+            pass
+        self._guide_show_step(start_index)
+
+    def _guide_show_step(self, index: int) -> None:
+        steps = ONBOARDING_GUIDE_STEPS
+        total = len(steps)
+        if total <= 0:
+            return
+        try:
+            idx = int(index)
+        except (TypeError, ValueError, OverflowError):
+            idx = 0
+        idx = max(0, min(total - 1, idx))
+        self._guide_step_index = idx
+        title, body = steps[idx]
+        step_text = f"Étape {idx + 1}/{total}"
+        for attr, value in (
+            ("_guide_step_var", step_text),
+            ("_guide_title_var", title),
+            ("_guide_body_var", body),
+        ):
+            var = getattr(self, attr, None)
+            if var is not None:
+                try:
+                    var.set(value)
+                except Exception:
+                    pass
+        prev_btn = getattr(self, "_guide_prev_btn", None)
+        if prev_btn is not None:
+            try:
+                prev_btn.configure(
+                    state=(tk.NORMAL if idx > 0 else tk.DISABLED),
+                    text="Précédent",
+                )
+            except Exception:
+                pass
+        next_btn = getattr(self, "_guide_next_btn", None)
+        if next_btn is not None:
+            try:
+                next_btn.configure(
+                    state=tk.NORMAL,
+                    text=("Commencer" if idx == total - 1 else "Suivant"),
+                )
+            except Exception:
+                pass
+
+    def _guide_next(self) -> None:
+        total = len(ONBOARDING_GUIDE_STEPS)
+        try:
+            idx = int(getattr(self, "_guide_step_index", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            idx = 0
+        if idx >= total - 1:
+            self._complete_guide_onboarding(skipped=False)
+        else:
+            self._guide_show_step(idx + 1)
+
+    def _guide_previous(self) -> None:
+        try:
+            idx = int(getattr(self, "_guide_step_index", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            idx = 0
+        if idx > 0:
+            self._guide_show_step(idx - 1)
+
+    def _guide_skip(self) -> None:
+        self._complete_guide_onboarding(skipped=True)
+
+    def _complete_guide_onboarding(self, *, skipped: bool = False) -> None:
+        config = getattr(self, "config", None)
+        if not isinstance(config, dict):
+            config = {}
+            self.config = config
+        config["guide_onboarding_completed"] = True
+        save = getattr(self, "_save_config_safe", None)
+        saved = False
+        if callable(save):
+            try:
+                saved = bool(save())
+            except Exception:
+                saved = False
+        close = getattr(self, "_close_guide_onboarding", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+        if skipped:
+            status = (
+                "Guide de démarrage passé — vous pouvez le revoir via "
+                "Paramètres → Maintenance → « Revoir le guide »."
+            )
+        else:
+            status = "Guide de démarrage terminé — bonne chasse !"
+        if not saved:
+            status += " (enregistrement config échoué)"
+        try:
+            self.var_status.set(status)
+        except Exception:
+            pass
+        if should_show_onboarding(
+            self.config, False, bool(getattr(self, "_closing", False))
+        ):
+            try:
+                root = getattr(self, "root", None)
+                if root is not None:
+                    self._onboarding_after_id = root.after(
+                        300, self._maybe_show_onboarding
+                    )
+            except Exception:
+                pass
+
+    def _close_guide_onboarding(self) -> None:
+        win = getattr(self, "_guide_window", None)
+        self._guide_window = None
+        self._guide_step_var = None
+        self._guide_title_var = None
+        self._guide_body_var = None
+        self._guide_prev_btn = None
+        self._guide_next_btn = None
         if win is not None:
             try:
                 win.grab_release()
@@ -6076,6 +6445,21 @@ class WaystoneOracleApp:
             command=self._settings_clear_cache,
         ).pack(side=tk.LEFT)
 
+        maint_row2 = tk.Frame(sec_maint, bg="#111827")
+        maint_row2.pack(fill=tk.X, pady=(0, 4))
+        tk.Button(
+            maint_row2,
+            text="Revoir le guide",
+            bg="#334155",
+            fg="#F8FAFC",
+            relief=tk.FLAT,
+            padx=10,
+            pady=3,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+            command=self._settings_open_guide,
+        ).pack(side=tk.LEFT)
+
         sec_discord = section("Veille Discord — deals T15")
         tk.Label(
             sec_discord,
@@ -6483,6 +6867,11 @@ class WaystoneOracleApp:
     def _settings_recalibrate(self) -> None:
         self._close_settings()
         self._open_calibration()
+
+    def _settings_open_guide(self) -> None:
+        self._settings_autosave()
+        self._close_settings()
+        self.root.after(50, self._open_guide_onboarding)
 
     def _settings_reset_toast_position(self) -> None:
         toast = getattr(self, "toast", None)
@@ -10694,6 +11083,7 @@ class WaystoneOracleApp:
             "_settings_window",
             "_diagnostics_window",
             "_onboarding_window",
+            "_guide_window",
             "_proxy_manager_window",
         ):
             win = getattr(self, window_attr, None)
@@ -10707,6 +11097,7 @@ class WaystoneOracleApp:
         for aid in (
             getattr(self, "_queue_after_id", None),
             getattr(self, "_onboarding_after_id", None),
+            getattr(self, "_guide_after_id", None),
             getattr(self, "_clip_after_id", None),
             getattr(self, "_warmer_after_id", None),
             getattr(self, "_rates_after_id", None),
