@@ -27,19 +27,110 @@ MAJOR_BRICK_TEXTS: dict[str, str] = {
 COOLDOWN_TRADE_TEXT = "Players have #% more Cooldown Recovery Rate"
 AILMENT_TYPO_TRADE_TEXT = "Monster have #% increased Elemental Ailment Application"
 
-_FIRST_INT_RE = re.compile(r"([+-]?\d+)")
-_FIRST_FLOAT_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)")
-_BASE_TIER_RE = re.compile(r"Waystone\s*\(Tier\s*(\d+)\)", re.IGNORECASE)
-_HEADER_TIER_RE = re.compile(r"^\s*Waystone Tier:\s*(\d+)", re.IGNORECASE)
-_REVIVES_RE = re.compile(r"^\s*Revives Available:\s*(\d+)", re.IGNORECASE)
+_SIGNED_NUM_SRC = r"[+\-\u2212]?\s*\d+(?:[.,]\d+)?"
+_UNSIGNED_NUM_SRC = r"\d+(?:[.,]\d+)?"
+_FIRST_INT_RE = re.compile(rf"({_SIGNED_NUM_SRC})")
+_FIRST_FLOAT_RE = re.compile(rf"({_SIGNED_NUM_SRC})")
+_BASE_TIER_RE = re.compile(r"(?:Waystone|Map)\s*\(\s*Tier\s*:?\s*(\d+)\s*\)", re.IGNORECASE)
+_TIER_IN_TEXT_RE = re.compile(
+    r"\b(?:waystone|map)\s*(?:\(\s*)?tier\s*[:=]?\s*(\d+)", re.IGNORECASE
+)
+_HEADER_TIER_RE = re.compile(r"^\s*(?:Waystone|Map)\s*Tier\s*[:=]?\s*(\d+)", re.IGNORECASE)
+_REVIVES_RE = re.compile(
+    r"^\s*(?:Revives Available|Waystone Revives)\s*[:=]?\s*(\d+)", re.IGNORECASE
+)
+_RARITY_RE = re.compile(r"^\s*Rarity:\s*([A-Za-z]+)", re.IGNORECASE)
+_KNOWN_RARITIES = ("normal", "magic", "rare", "unique")
+
+
+def _parse_number(raw: object) -> float | None:
+    """Parse a signed number tolerating Unicode minus, spaces and decimal commas."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    s = s.replace("\u2212", "-").replace("\u2013", "-").replace("\u2014", "-")
+    s = re.sub(r"\s+", "", s)
+    if not s:
+        return None
+    if "," in s and "." in s:
+        s = s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".")
+    m = re.search(r"[+\-]?\d+(?:\.\d+)?", s)
+    if not m:
+        return None
+    try:
+        value = float(m.group(0))
+    except ValueError:
+        return None
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    return value
+
+
+def _parse_int(raw: object) -> int | None:
+    value = _parse_number(raw)
+    if value is None:
+        return None
+    return int(value)
+
+
+def _coerce_bool(raw: object) -> bool:
+    """Explicit boolean coercion: 'false'/'0' MUST be False (never bool('false'))."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return raw != 0
+    if isinstance(raw, str):
+        value = raw.strip().lower()
+        if value in ("true", "1", "yes", "y", "oui", "corrupted"):
+            return True
+        if value in ("false", "0", "no", "n", "non", "", "none", "null", "uncorrupted"):
+            return False
+        return False
+    return False
+
+
+def _extract_tier_from_texts(texts: list[str]) -> int:
+    for text in texts:
+        if not text:
+            continue
+        m = _BASE_TIER_RE.search(text) or _TIER_IN_TEXT_RE.search(text)
+        if m:
+            value = _parse_int(m.group(1))
+            if value is not None and value > 0:
+                return value
+    return 0
+
+# PoE 2 advanced Ctrl+C copy mod headers, e.g.
+# { Prefix Modifier "Rapid" (Tier: 1) — Attack Speed }
+# { Fractured Suffix Modifier ... } / { Desecrated Prefix Modifier ... }
+_ADVANCED_MOD_HEADER_RE = re.compile(
+    r"^\s*\{\s*(?:[A-Za-z]+\s+)*(Prefix|Suffix|Unique)\s+Modifier\b",
+    re.IGNORECASE,
+)
+_ADVANCED_ANY_MOD_HEADER_RE = re.compile(
+    r"^\s*\{\s*[^{}]*\bModifier\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_rarity(raw: object) -> str:
+    """Normalize known rarities; missing/unknown values fall back to 'rare'.
+
+    The fallback is documented to preserve legacy payload compatibility. Unknown
+    rarity strings are intentionally NOT trusted as distinct site filter values.
+    """
+    value = str(raw or "").strip().lower()
+    return value if value in _KNOWN_RARITIES else "rare"
 
 # Header (augmented) stat lines in Ctrl+C text
 _HEADER_STAT_PATTERNS: dict[str, re.Pattern[str]] = {
-    "item_rarity": re.compile(r"^\s*(?:Item Rarity|Waystone IIR):\s*([+-]?\d+)%", re.IGNORECASE),
-    "pack_size": re.compile(r"^\s*(?:Pack Size|Waystone Packsize):\s*([+-]?\d+)%", re.IGNORECASE),
-    "monster_rarity": re.compile(r"^\s*(?:Monster Rarity):\s*([+-]?\d+)%", re.IGNORECASE),
-    "monster_effectiveness": re.compile(r"^\s*(?:Monster Effectiveness):\s*([+-]?\d+)%", re.IGNORECASE),
-    "waystone_drop_chance": re.compile(r"^\s*Waystone Drop Chance:\s*([+-]?\d+)%", re.IGNORECASE),
+    "item_rarity": re.compile(rf"^\s*(?:Item Rarity|Waystone IIR):\s*({_SIGNED_NUM_SRC})%", re.IGNORECASE),
+    "pack_size": re.compile(rf"^\s*(?:Pack Size|Waystone Packsize):\s*({_SIGNED_NUM_SRC})%", re.IGNORECASE),
+    "monster_rarity": re.compile(rf"^\s*(?:Monster Rarity):\s*({_SIGNED_NUM_SRC})%", re.IGNORECASE),
+    "monster_effectiveness": re.compile(rf"^\s*(?:Monster Effectiveness):\s*({_SIGNED_NUM_SRC})%", re.IGNORECASE),
+    "waystone_drop_chance": re.compile(rf"^\s*(?:Waystone Drop Chance):\s*({_SIGNED_NUM_SRC})%", re.IGNORECASE),
 }
 
 # Property names seen in /api/trade2/fetch item["properties"]
@@ -55,15 +146,15 @@ _JSON_PROP_MAP: dict[str, str] = {
 
 # Regexes for the 4 major brick mods on Waystone explicit mod lines
 _BRICK_LESS_RECOVERY_RE = re.compile(
-    r"Players have\s+(\d+(?:\.\d+)?)%\s+less Recovery Rate of Life and Energy Shield",
+    rf"Players have\s+({_SIGNED_NUM_SRC})%\s+less Recovery Rate of Life and Energy Shield",
     re.IGNORECASE,
 )
 _BRICK_MAX_RES_RE = re.compile(
-    r"([+-]?\d+(?:\.\d+)?)%\s+maximum Player Resistances",
+    rf"({_SIGNED_NUM_SRC})%\s+maximum Player Resistances",
     re.IGNORECASE,
 )
 _BRICK_ELE_PEN_RE = re.compile(
-    r"Monster Damage Penetrates\s+(\d+(?:\.\d+)?)%\s+Elemental Resistances",
+    rf"Monster Damage Penetrates\s+({_SIGNED_NUM_SRC})%\s+Elemental Resistances",
     re.IGNORECASE,
 )
 _BRICK_TEMP_CHAINS_RE = re.compile(
@@ -73,20 +164,22 @@ _BRICK_TEMP_CHAINS_RE = re.compile(
 
 # Extra documented parsing traps
 _COOLDOWN_LESS_RE = re.compile(
-    r"Players have\s+(\d+(?:\.\d+)?)%\s+less Cooldown Recovery Rate",
+    rf"Players have\s+({_SIGNED_NUM_SRC})%\s+less Cooldown Recovery Rate",
     re.IGNORECASE,
 )
 _COOLDOWN_MORE_RE = re.compile(
-    r"Players have\s+([+-]?\d+(?:\.\d+)?)%\s+more Cooldown Recovery Rate",
+    rf"Players have\s+({_SIGNED_NUM_SRC})%\s+more Cooldown Recovery Rate",
     re.IGNORECASE,
 )
 _AILMENT_APP_RE = re.compile(
-    r"Monsters?\s+have\s+(\d+(?:\.\d+)?)%\s+increased Elemental Ailment Application",
+    rf"Monsters?\s+have\s+({_SIGNED_NUM_SRC})%\s+increased Elemental Ailment Application",
     re.IGNORECASE,
 )
 
 # Clean advanced Ctrl+C range annotations like "40(30-50)" and PoE 2 markup like "[Key|Label]" or "[Attack]"
-_ROLLED_RANGE_RE = re.compile(r"(?<=\d)\(\s*[+-]?\d+(?:\.\d+)?\s*[-–—]\s*[+-]?\d+(?:\.\d+)?\s*\)")
+_ROLLED_RANGE_RE = re.compile(
+    rf"(?<=\d)\s*\(\s*[+\-\u2212]?\s*\d+(?:[.,]\d+)?\s*[-–—]\s*[+\-\u2212]?\s*\d+(?:[.,]\d+)?\s*\)"
+)
 _POE2_MARKUP_PIPE_RE = re.compile(r"\[[^\[\]|]+\|([^\[\]]+)\]")
 _POE2_MARKUP_SIMPLE_RE = re.compile(r"\[([^\[\]|]+)\]")
 
@@ -124,7 +217,9 @@ def detect_mods_and_bricks(
 
         m = _BRICK_LESS_RECOVERY_RE.search(line)
         if m:
-            val = float(m.group(1))
+            val = _parse_number(m.group(1))
+            if val is None:
+                continue
             parsed["less_recovery"] = val
             if "less_recovery" not in bricks:
                 bricks.append("less_recovery")
@@ -132,7 +227,9 @@ def detect_mods_and_bricks(
 
         m = _BRICK_MAX_RES_RE.search(line)
         if m:
-            val = float(m.group(1))
+            val = _parse_number(m.group(1))
+            if val is None:
+                continue
             parsed["max_res"] = val
             # API trap: negative values like -8% are bricks; positive values are NOT bricks.
             if val <= max_res_brick_max and "max_res" not in bricks:
@@ -141,7 +238,9 @@ def detect_mods_and_bricks(
 
         m = _BRICK_ELE_PEN_RE.search(line)
         if m:
-            val = float(m.group(1))
+            val = _parse_number(m.group(1))
+            if val is None:
+                continue
             parsed["ele_pen"] = val
             if "ele_pen" not in bricks:
                 bricks.append("ele_pen")
@@ -156,17 +255,23 @@ def detect_mods_and_bricks(
         # Known trap #1: "less Cooldown Recovery Rate" is stored as NEGATIVE on "more Cooldown Recovery Rate"
         m = _COOLDOWN_LESS_RE.search(line)
         if m:
-            parsed["cooldown_recovery_more"] = -abs(float(m.group(1)))
+            val = _parse_number(m.group(1))
+            if val is not None:
+                parsed["cooldown_recovery_more"] = -abs(val)
             continue
         m = _COOLDOWN_MORE_RE.search(line)
         if m:
-            parsed["cooldown_recovery_more"] = float(m.group(1))
+            val = _parse_number(m.group(1))
+            if val is not None:
+                parsed["cooldown_recovery_more"] = val
             continue
 
         # Known trap #2: Official singular typo "Monster have #% increased Elemental Ailment Application"
         m = _AILMENT_APP_RE.search(line)
         if m:
-            parsed["elemental_ailment_application"] = float(m.group(1))
+            val = _parse_number(m.group(1))
+            if val is not None:
+                parsed["elemental_ailment_application"] = val
             continue
 
     return bricks, parsed
@@ -177,10 +282,10 @@ def is_waystone_clipboard_text(text: str) -> bool:
     if not text or "--------" not in text:
         return False
     lower = text.lower()
-    return (
+    return bool(
         "item class: waystones" in lower
-        or "waystone tier:" in lower
-        or ("waystone (tier" in lower and "rarity:" in lower)
+        or re.search(r"\b(?:waystone|map)\s*tier\s*[:=]", lower)
+        or re.search(r"waystone\s*\(\s*tier\b", lower) and "rarity:" in lower
     )
 
 
@@ -201,6 +306,12 @@ def parse_waystone_clipboard(text: str, max_res_brick_max: int = -6) -> Waystone
     header = sections[0]
     name = ""
     base_type = ""
+    rarity = "rare"
+    for ln in header:
+        m_rarity = _RARITY_RE.match(ln)
+        if m_rarity:
+            rarity = _normalize_rarity(m_rarity.group(1))
+            break
     non_meta = [ln for ln in header if not ln.startswith("Item Class:") and not ln.startswith("Rarity:")]
     if len(non_meta) >= 2:
         name = non_meta[0]
@@ -209,10 +320,7 @@ def parse_waystone_clipboard(text: str, max_res_brick_max: int = -6) -> Waystone
         name = non_meta[0]
         base_type = non_meta[0]
 
-    tier = 0
-    m_base = _BASE_TIER_RE.search(base_type or name)
-    if m_base:
-        tier = int(m_base.group(1))
+    tier = _extract_tier_from_texts([base_type, name, " ".join(header)])
 
     revives: int | None = None
     corrupted = False
@@ -224,6 +332,13 @@ def parse_waystone_clipboard(text: str, max_res_brick_max: int = -6) -> Waystone
         "waystone_drop_chance": 0,
     }
     explicit_mods: list[str] = []
+    # Count explicit affix headers globally so advanced copies stay detectable
+    # even if a header line lands in an unusual section.
+    advanced_affix_headers = sum(
+        1
+        for raw_line in (text or "").replace("\r\n", "\n").splitlines()
+        if _ADVANCED_MOD_HEADER_RE.match(raw_line.strip())
+    )
 
     for sec_idx, lines in enumerate(sections[1:], start=1):
         # Skip flavor/help text or item level / requirements-only sections
@@ -237,25 +352,31 @@ def parse_waystone_clipboard(text: str, max_res_brick_max: int = -6) -> Waystone
         for ln in lines:
             mt = _HEADER_TIER_RE.match(ln)
             if mt:
-                tier = int(mt.group(1))
+                parsed_tier = _parse_int(mt.group(1))
+                if parsed_tier is not None and parsed_tier > 0:
+                    tier = parsed_tier
                 is_prop_section = True
                 continue
             mr = _REVIVES_RE.match(ln)
             if mr:
-                revives = int(mr.group(1))
+                parsed_rev = _parse_int(mr.group(1))
+                if parsed_rev is not None:
+                    revives = parsed_rev
                 is_prop_section = True
                 continue
             matched_stat = False
             for key, pat in _HEADER_STAT_PATTERNS.items():
                 ms = pat.match(ln)
                 if ms:
-                    stats_dict[key] = int(ms.group(1))
+                    parsed_stat = _parse_int(ms.group(1))
+                    if parsed_stat is not None:
+                        stats_dict[key] = parsed_stat
                     is_prop_section = True
                     matched_stat = True
                     break
             if matched_stat:
                 continue
-            if ln.lower().startswith(("monster level:", "waystone tier:", "revives available:")):
+            if ln.lower().startswith(("monster level:", "waystone tier:", "map tier:", "revives available:")):
                 is_prop_section = True
                 continue
 
@@ -280,7 +401,21 @@ def parse_waystone_clipboard(text: str, max_res_brick_max: int = -6) -> Waystone
                 continue
             if low.endswith("(implicit)") or low.endswith("(enchant)"):
                 continue
-            explicit_mods.append(_clean_mod_line(ln))
+            # PoE 2 advanced copy headers ({ Prefix Modifier ... }): never treat
+            # the header itself as a mod line. If the line carries trailing mod
+            # text after '}', keep that text.
+            if _ADVANCED_ANY_MOD_HEADER_RE.match(ln):
+                if "}" in ln:
+                    tail = _clean_mod_line(ln.rsplit("}", 1)[1])
+                    if tail and tail not in explicit_mods:
+                        explicit_mods.append(tail)
+                continue
+            cleaned = _clean_mod_line(ln)
+            if cleaned and cleaned not in explicit_mods:
+                explicit_mods.append(cleaned)
+
+    if tier <= 0:
+        return None
 
     bricks, parsed_vals = detect_mods_and_bricks(explicit_mods, max_res_brick_max=max_res_brick_max)
 
@@ -294,12 +429,16 @@ def parse_waystone_clipboard(text: str, max_res_brick_max: int = -6) -> Waystone
         explicit_mods=explicit_mods,
         brick_mods=bricks,
         parsed_mod_values=parsed_vals,
+        rarity=rarity,
+        modifier_count=advanced_affix_headers if advanced_affix_headers > 0 else None,
     )
 
 
 def _extract_first_int(text: str) -> int | None:
-    m = _FIRST_INT_RE.search(text or "")
-    return int(m.group(1)) if m else None
+    m = _FIRST_INT_RE.search(str(text or ""))
+    if not m:
+        return None
+    return _parse_int(m.group(1))
 
 
 def parse_trade_fetch_entry(
@@ -316,14 +455,16 @@ def parse_trade_fetch_entry(
     listing = entry.get("listing") if isinstance(entry.get("listing"), dict) else {}
     stash = listing.get("stash") if isinstance(listing.get("stash"), dict) else {}
 
-    base_type = str(item.get("baseType") or item.get("typeLine") or "").strip()
+    type_line = str(item.get("typeLine") or "").strip()
+    base_type = str(item.get("baseType") or type_line or "").strip()
     name = str(item.get("name") or "").strip()
     full_name = f"{name} {base_type}".strip() if name and base_type and name != base_type else (name or base_type)
+    is_waystone = any(
+        "waystone" in candidate.lower()
+        for candidate in (base_type, type_line, name, full_name)
+    )
 
-    tier = 0
-    m_base = _BASE_TIER_RE.search(base_type or full_name)
-    if m_base:
-        tier = int(m_base.group(1))
+    tier = _extract_tier_from_texts([base_type, type_line, name, full_name])
 
     revives: int | None = None
     stats_dict: dict[str, int] = {
@@ -337,21 +478,23 @@ def parse_trade_fetch_entry(
     for prop in item.get("properties") or []:
         if not isinstance(prop, dict):
             continue
-        pname = strip_poe2_markup(str(prop.get("name") or "")).lower()
+        pname = re.sub(r"\s+", " ", strip_poe2_markup(str(prop.get("name") or "")).lower()).strip()
         values = prop.get("values") or []
         raw_val = ""
         if values and isinstance(values[0], (list, tuple)) and values[0]:
             raw_val = str(values[0][0])
         elif isinstance(values, str):
             raw_val = values
+        elif isinstance(values, (int, float)) and not isinstance(values, bool):
+            raw_val = str(values)
 
         if pname in ("waystone tier", "map tier"):
             val = _extract_first_int(raw_val)
-            if val is not None:
+            if val is not None and val > 0:
                 tier = val
         elif pname in ("revives available", "waystone revives"):
             val = _extract_first_int(raw_val)
-            if val is not None:
+            if val is not None and val >= 0:
                 revives = val
         elif pname in _JSON_PROP_MAP:
             val = _extract_first_int(raw_val)
@@ -359,14 +502,34 @@ def parse_trade_fetch_entry(
                 stats_dict[_JSON_PROP_MAP[pname]] = val
 
     mod_lines: list[str] = []
-    for key in ("explicitMods", "fracturedMods", "desecratedMods"):
-        for mod in item.get(key) or []:
+    seen_mod_lines: set[str] = set()
+    for key in (
+        "explicitMods",
+        "fracturedMods",
+        "desecratedMods",
+        "implicitMods",
+        "craftedMods",
+        "enchantMods",
+        "runeMods",
+        "augmentMods",
+    ):
+        raw_mods = item.get(key)
+        if not isinstance(raw_mods, list):
+            continue
+        for mod in raw_mods:
+            cleaned = ""
             if isinstance(mod, str) and mod.strip():
-                mod_lines.append(_clean_mod_line(mod))
+                cleaned = _clean_mod_line(mod)
             elif isinstance(mod, dict):
                 desc = mod.get("description") or mod.get("text")
                 if isinstance(desc, str) and desc.strip():
-                    mod_lines.append(_clean_mod_line(desc))
+                    cleaned = _clean_mod_line(desc)
+            if cleaned and cleaned not in seen_mod_lines:
+                seen_mod_lines.add(cleaned)
+                mod_lines.append(cleaned)
+
+    if is_waystone and tier <= 0:
+        return None
 
     bricks, parsed_vals = detect_mods_and_bricks(mod_lines, max_res_brick_max=max_res_brick_max)
 
@@ -375,12 +538,24 @@ def parse_trade_fetch_entry(
     x = int(x_val) if isinstance(x_val, int) and not isinstance(x_val, bool) else None
     y = int(y_val) if isinstance(y_val, int) and not isinstance(y_val, bool) else None
     stash_name = str(stash.get("name")) if stash.get("name") is not None else None
+    raw_mod_count = item.get("modifier_count")
+    modifier_count: int | None = None
+    if (
+        isinstance(raw_mod_count, int)
+        and not isinstance(raw_mod_count, bool)
+        and raw_mod_count >= 0
+    ):
+        modifier_count = raw_mod_count
+    elif isinstance(raw_mod_count, float) and raw_mod_count.is_integer() and raw_mod_count >= 0:
+        modifier_count = int(raw_mod_count)
+    elif isinstance(raw_mod_count, str) and raw_mod_count.strip().isdigit():
+        modifier_count = int(raw_mod_count.strip())
 
     return WaystoneItem(
         name=full_name or f"Waystone (Tier {tier})",
         base_type=base_type or f"Waystone (Tier {tier})",
         tier=tier,
-        corrupted=bool(item.get("corrupted", False)),
+        corrupted=_coerce_bool(item.get("corrupted", False)),
         revives=revives,
         stats=WaystoneStats(**stats_dict),
         explicit_mods=mod_lines,
@@ -389,5 +564,7 @@ def parse_trade_fetch_entry(
         x=x,
         y=y,
         stash_name=stash_name,
-        item_id=str(entry.get("id") or item.get("id") or "") or None,
+        item_id=str(item.get("id") or entry.get("id") or "") or None,
+        rarity=_normalize_rarity(item.get("rarity")) if item.get("rarity") is not None else "rare",
+        modifier_count=modifier_count,
     )

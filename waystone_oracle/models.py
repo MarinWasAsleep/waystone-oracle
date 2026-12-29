@@ -2,16 +2,110 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
 
+CURRENCY_UNITS: dict[str, str] = {
+    "chaos": "c",
+    "divine": "d",
+    "exalted": "ex",
+}
+
+# Canonical confidence labels emitted by the pricing engine (French UI contract).
+CONFIDENCE_FIABLE = "Fiable"
+CONFIDENCE_A_CONFIRMER = "À confirmer"
+CONFIDENCE_PEU_FIABLE = "Peu fiable"
+
+
+def format_amount(value: float) -> str:
+    """Compact human-readable amount: integers without decimals, small values with 2 decimals.
+
+    Never let compact rounding jump across a price-tier boundary (1/10/20):
+    e.g. 0.96 must stay "0.96" instead of becoming "1", 10.04 must stay
+    "10.04" instead of "10", and 19.96 must stay "19.96" instead of "20".
+    """
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if not math.isfinite(val):
+        return str(val)
+    rounded = int(round(val))
+    if abs(val - round(val)) < 0.05:
+        av = abs(val)
+        ar = abs(rounded)
+        crossed_boundary = False
+        for boundary in (1, 10, 20):
+            if (av < boundary <= ar) or (av > boundary >= ar):
+                crossed_boundary = True
+                break
+        if crossed_boundary:
+            return f"{val:.2f}"
+        return str(rounded)
+    if abs(val) >= 0.095:
+        return f"{val:.1f}"
+    return f"{val:.2f}"
+
+
+def convert_currency_amount(
+    amount: float | None,
+    from_currency: str,
+    to_currency: str,
+    divine_to_chaos: float = 22.3,
+    exalted_to_chaos: float = 0.0556,
+) -> float | None:
+    """Convert between chaos / divine / exalted using chaos as the pivot.
+
+    Returns None when the amount/rate is non-finite, when a required rate is
+    <= 0, or when either currency is unknown.
+    """
+    if amount is None:
+        return None
+    try:
+        val = float(amount)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    src = (from_currency or "chaos").strip().lower()
+    dst = (to_currency or "chaos").strip().lower()
+    if src not in ("chaos", "divine", "exalted") or dst not in ("chaos", "divine", "exalted"):
+        return None
+    try:
+        div = float(divine_to_chaos)
+        exa = float(exalted_to_chaos)
+    except (TypeError, ValueError):
+        return None
+    if src == "chaos":
+        chaos = val
+    elif src == "divine":
+        if not (math.isfinite(div) and div > 0):
+            return None
+        chaos = val * div
+    else:  # exalted
+        if not (math.isfinite(exa) and exa > 0):
+            return None
+        chaos = val * exa
+    if dst == "chaos":
+        return chaos
+    if dst == "divine":
+        if not (math.isfinite(div) and div > 0):
+            return None
+        return chaos / div
+    if not (math.isfinite(exa) and exa > 0):
+        return None
+    return chaos / exa
+
+
 class PriceTier(str, Enum):
-    GRAY = "GRAY"    # < 1c (or Tier <= 14)
-    BLUE = "BLUE"    # 1c .. <= 8c (1-10c safe bucket)
-    GREEN = "GREEN"  # > 8c .. < 18c (10-20c safe bucket)
-    GOLD = "GOLD"    # >= 18c (20c+, Divine, rare/unverified without upper bound, or big peak)
+    GRAY = "GRAY"        # < 1c (or Tier <= 14)
+    BLUE = "BLUE"        # 1c .. <= 10c
+    GREEN = "GREEN"      # > 10c .. < 20c
+    GOLD = "GOLD"        # >= 20c (only when proven/verified; never forced)
+    UNKNOWN = "UNKNOWN"  # No reliable local price; never counted/displayed as BLUE
 
     @property
     def label(self) -> str:
@@ -20,6 +114,7 @@ class PriceTier(str, Enum):
             PriceTier.BLUE: "1–10c",
             PriceTier.GREEN: "10–20c",
             PriceTier.GOLD: "20c+",
+            PriceTier.UNKNOWN: "Inconnu",
         }[self]
 
     @property
@@ -29,15 +124,19 @@ class PriceTier(str, Enum):
             PriceTier.BLUE: "#3B82F6",
             PriceTier.GREEN: "#22C55E",
             PriceTier.GOLD: "#F59E0B",
+            PriceTier.UNKNOWN: "#94A3B8",
         }[self]
 
     @property
     def sort_rank(self) -> int:
+        # UNKNOWN sits between GREEN and BLUE so valuable unknown maps are never
+        # buried under cheap known BLUE maps.
         return {
             PriceTier.GOLD: 0,
             PriceTier.GREEN: 1,
-            PriceTier.BLUE: 2,
-            PriceTier.GRAY: 3,
+            PriceTier.UNKNOWN: 2,
+            PriceTier.BLUE: 3,
+            PriceTier.GRAY: 4,
         }[self]
 
 
@@ -71,17 +170,20 @@ class WaystoneStats:
         )
 
     def short_summary(self) -> str:
+        def _fmt(value: int) -> str:
+            return f"+{value}%" if value > 0 else f"{value}%"
+
         parts: list[str] = []
         if self.monster_effectiveness:
-            parts.append(f"Eff +{self.monster_effectiveness}%")
+            parts.append(f"Eff {_fmt(self.monster_effectiveness)}")
         if self.item_rarity:
-            parts.append(f"IIR +{self.item_rarity}%")
+            parts.append(f"IIR {_fmt(self.item_rarity)}")
         if self.monster_rarity:
-            parts.append(f"MRar +{self.monster_rarity}%")
+            parts.append(f"MRar {_fmt(self.monster_rarity)}")
         if self.pack_size:
-            parts.append(f"Pack +{self.pack_size}%")
+            parts.append(f"Pack {_fmt(self.pack_size)}")
         if self.waystone_drop_chance:
-            parts.append(f"Drop +{self.waystone_drop_chance}%")
+            parts.append(f"Drop {_fmt(self.waystone_drop_chance)}")
         return " | ".join(parts) if parts else "Aucune stat d'en-tête"
 
 
@@ -102,6 +204,10 @@ class WaystoneItem:
     y: int | None = None
     stash_name: str | None = None
     item_id: str | None = None
+    rarity: str = "rare"
+    # Number of explicit affix modifiers when known (PoE2 advanced Ctrl+C copy);
+    # None for legacy snapshots / trade fetch entries without that information.
+    modifier_count: int | None = None
 
     @property
     def has_major_brick(self) -> bool:
@@ -124,6 +230,13 @@ class BucketKey:
     currency: str  # "chaos" or "divine"
     league: str = ""
     status: str = "securable"
+    # Optional upper bounds for targeted comparable-box ("band") queries.
+    # Empty for legacy floor/exact buckets -> to_str stays backward compatible.
+    max_stats: tuple[tuple[str, int], ...] = ()
+    # Optional rarity for site-default waystone queries ("" keeps old keys/API).
+    rarity: str = ""
+    # Optional explicit-affix filter (opt-in; omitted from legacy keys when None).
+    min_mod_count: int | None = None
 
     def stat_vector(self) -> tuple[int, int, int, int, int]:
         d = dict(self.top_stats)
@@ -135,12 +248,31 @@ class BucketKey:
             int(d.get("waystone_drop_chance", 0)),
         )
 
+    def max_stat_vector(self) -> tuple[int, int, int, int, int]:
+        d = dict(self.max_stats)
+        return (
+            int(d.get("monster_effectiveness", 0)),
+            int(d.get("item_rarity", 0)),
+            int(d.get("monster_rarity", 0)),
+            int(d.get("pack_size", 0)),
+            int(d.get("waystone_drop_chance", 0)),
+        )
+
     def to_str(self) -> str:
         stats_s = ",".join(f"{k}>={v}" for k, v in self.top_stats) or "floor"
+        max_s = ""
+        if self.max_stats:
+            max_s = "|max:" + ",".join(f"{k}<={v}" for k, v in self.max_stats)
         lg = self.league or "*"
+        rarity_s = f"|rarity={self.rarity}" if self.rarity else ""
+        mods_s = (
+            f"|mods>={int(self.min_mod_count)}"
+            if self.min_mod_count is not None
+            else ""
+        )
         return (
             f"{lg}|{self.status}|T{self.tier}|corr={int(self.corrupted)}|rev0={int(self.revives_zero)}|"
-            f"{stats_s}|nobrick={int(self.exclude_bricks)}|{self.currency}"
+            f"{stats_s}{max_s}|nobrick={int(self.exclude_bricks)}|{self.currency}{rarity_s}{mods_s}"
         )
 
 
@@ -197,22 +329,78 @@ class PriceEstimate:
     lower_bound_c: float | None = None
     upper_bound_c: float | None = None
     total_matches: int | None = None
+    price_bound: str = ""  # "" | "lower" (≥) | "upper" (≤) when market_price is a bound
+    # First raw live-query listings in exact API/fetch order (before any dedup,
+    # distance sort or filtering), so the UI can show the actual sources used.
+    live_results: list[ComparableListing] = field(default_factory=list)
+    # Trust tier: one of CONFIDENCE_FIABLE / CONFIDENCE_A_CONFIRMER /
+    # CONFIDENCE_PEU_FIABLE. Empty on legacy objects -> derived by confidence_label.
+    confidence_level: str = ""
+    # Numeric chaos price range (low <= high, always >= 0).
+    price_range_low_c: float | None = None
+    price_range_high_c: float | None = None
+    # Concise French bullet lines for the "Pourquoi ce prix" UI panel.
+    explanation: list[str] = field(default_factory=list)
 
-    def display_price(self) -> str:
+    @property
+    def confidence_label(self) -> str:
+        if self.confidence_level:
+            return self.confidence_level
+        return CONFIDENCE_PEU_FIABLE if self.unverified else CONFIDENCE_FIABLE
+
+    def display_price(
+        self,
+        display_currency: str = "auto",
+        divine_to_chaos: float = 22.3,
+        exalted_to_chaos: float = 0.0556,
+    ) -> str:
+        """Format the price in the requested currency (auto / chaos / divine / exalted)."""
         suffix = "?" if self.unverified else ""
+        target = (display_currency or "auto").strip().lower()
+        if target not in ("auto", "chaos", "divine", "exalted"):
+            target = "auto"
+        if self.price_tier == PriceTier.UNKNOWN:
+            # Unknown has no market price at all; never masquerade as BLUE/1c.
+            return "?"
         if self.market_price is None:
             if self.price_tier == PriceTier.GRAY:
                 return "<1c"
             if self.price_tier == PriceTier.GOLD:
-                if self.lower_bound_c is not None and self.lower_bound_c >= 18.0:
-                    return f"≥{int(round(self.lower_bound_c))}c{suffix}"
-                return f"20c+{suffix}"
+                has_lower = self.lower_bound_c is not None and self.lower_bound_c >= 20.0
+                base = float(self.lower_bound_c) if has_lower else 20.0
+                if target in ("auto", "chaos"):
+                    if has_lower:
+                        return f"≥{int(round(base))}c{suffix}"
+                    return f"20c+{suffix}"
+                converted = convert_currency_amount(
+                    base, "chaos", target, divine_to_chaos, exalted_to_chaos
+                )
+                if converted is None:
+                    if has_lower:
+                        return f"≥{int(round(base))}c{suffix}"
+                    return f"20c+{suffix}"
+                return f"≥{format_amount(converted)}{CURRENCY_UNITS[target]}{suffix}"
             return "?"
-        unit = "d" if self.currency == "divine" else "c"
-        val = self.market_price
-        if abs(val - round(val)) < 0.05:
-            return f"{int(round(val))}{unit}{suffix}"
-        return f"{val:.1f}{unit}{suffix}"
+        src_currency = (self.currency or "chaos").strip().lower()
+        prefix = {
+            "lower": "≥",
+            "upper": "≤",
+            "approx": "≈",
+        }.get(self.price_bound, "")
+        if target == "auto":
+            unit = CURRENCY_UNITS.get(src_currency, "c")
+            return f"{prefix}{format_amount(float(self.market_price))}{unit}{suffix}"
+        converted = convert_currency_amount(
+            float(self.market_price),
+            src_currency,
+            target,
+            divine_to_chaos,
+            exalted_to_chaos,
+        )
+        if converted is None:
+            unit = CURRENCY_UNITS.get(src_currency, "c")
+            return f"{prefix}{format_amount(float(self.market_price))}{unit}{suffix}"
+        return f"{prefix}{format_amount(converted)}{CURRENCY_UNITS.get(target, 'c')}{suffix}"
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
@@ -230,4 +418,20 @@ class PriceEstimate:
             "lower_bound_c": self.lower_bound_c,
             "upper_bound_c": self.upper_bound_c,
             "reason": self.reason,
+            "confidence_level": self.confidence_label,
+            "price_range_low_c": self.price_range_low_c,
+            "price_range_high_c": self.price_range_high_c,
+            "explanation": list(self.explanation),
+            "total_matches": self.total_matches,
+            "price_bound": self.price_bound,
+            "live_results_count": len(self.live_results),
+            "live_results_preview": [
+                {
+                    "listing_id": lst.listing_id,
+                    "account_name": lst.account_name,
+                    "price_amount": lst.price_amount,
+                    "price_currency": lst.price_currency,
+                }
+                for lst in self.live_results[:10]
+            ],
         }

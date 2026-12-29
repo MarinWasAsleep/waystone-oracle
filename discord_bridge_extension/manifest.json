@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "WaystoneOracle Discord Bridge",
+  "version": "1.0.0",
+  "description": "Relie le salon Discord Web au pont local WaystoneOracle, sans bot (DOM de l'onglet ouvert).",
+  "content_scripts": [
+    {
+      "matches": [
+        "https://discord.com/channels/645607528297922560/*",
+        "https://ptb.discord.com/channels/645607528297922560/*",
+        "https://canary.discord.com/channels/645607528297922560/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ]
+}
