@@ -7,6 +7,10 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
+import re
+import shutil
+import subprocess
 import sys
 import threading
 import tkinter as tk
@@ -500,6 +504,200 @@ def clamp_header_offset(tabs: list[str], stash_y: int, header_h: int) -> int:
         y = 0
     hh = max(0, int(header_h))
     return hh if y >= hh else 0
+
+
+# ---------------------------------------------------------------------------
+# Pure monitor / rectangle helpers
+# ---------------------------------------------------------------------------
+
+
+def _coerce_rect(value: Any) -> tuple[int, int, int, int] | None:
+    """Coerce a rectangle-like value into an int ``(x, y, w, h)`` with positive size."""
+    try:
+        if value is None:
+            return None
+        items = list(value)
+        if len(items) < 4:
+            return None
+        x, y, w, h = (int(items[i]) for i in range(4))
+        if w <= 0 or h <= 0:
+            return None
+        return (x, y, w, h)
+    except Exception:
+        return None
+
+
+def _valid_monitors(
+    monitors: list[tuple[int, int, int, int]] | None,
+) -> list[tuple[int, int, int, int]]:
+    result: list[tuple[int, int, int, int]] = []
+    try:
+        for monitor in monitors or []:
+            rect = _coerce_rect(monitor)
+            if rect is not None:
+                result.append(rect)
+    except Exception:
+        return []
+    return result
+
+
+def _parse_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def rect_intersection_area(
+    a: tuple[int, int, int, int], b: tuple[int, int, int, int]
+) -> int:
+    """Area of the intersection between two ``(x, y, w, h)`` rectangles."""
+    ra = _coerce_rect(a)
+    rb = _coerce_rect(b)
+    if ra is None or rb is None:
+        return 0
+    ax, ay, aw, ah = ra
+    bx, by, bw, bh = rb
+    x1 = max(ax, bx)
+    y1 = max(ay, by)
+    x2 = min(ax + aw, bx + bw)
+    y2 = min(ay + ah, by + bh)
+    if x2 <= x1 or y2 <= y1:
+        return 0
+    return int((x2 - x1) * (y2 - y1))
+
+
+def choose_monitor_for_point(
+    x: int, y: int, monitors: list[tuple[int, int, int, int]] | None
+) -> tuple[int, int, int, int] | None:
+    """Return the monitor containing the point, or None if there is none."""
+    px = _parse_int(x)
+    py = _parse_int(y)
+    if px is None or py is None:
+        return None
+    for monitor in _valid_monitors(monitors):
+        mx, my, mw, mh = monitor
+        if mx <= px < mx + mw and my <= py < my + mh:
+            return monitor
+    return None
+
+
+def choose_monitor_for_rect(
+    rect: tuple[int, int, int, int],
+    monitors: list[tuple[int, int, int, int]] | None,
+) -> tuple[int, int, int, int] | None:
+    """Return the monitor with the largest intersection, else the one nearest the centre."""
+    r = _coerce_rect(rect)
+    mons = _valid_monitors(monitors)
+    if r is None or not mons:
+        return None
+    best: tuple[int, int, int, int] | None = None
+    best_area = 0
+    for monitor in mons:
+        area = rect_intersection_area(r, monitor)
+        if area > best_area:
+            best_area = area
+            best = monitor
+    if best is not None:
+        return best
+    cx = r[0] + r[2] // 2
+    cy = r[1] + r[3] // 2
+    point_monitor = choose_monitor_for_point(cx, cy, mons)
+    if point_monitor is not None:
+        return point_monitor
+
+    def _distance_key(monitor: tuple[int, int, int, int]) -> tuple[int, int, int]:
+        mx, my, mw, mh = monitor
+        dx = max(mx - cx, 0, cx - (mx + mw - 1))
+        dy = max(my - cy, 0, cy - (my + mh - 1))
+        return (dx * dx + dy * dy, mx, my)
+
+    return min(mons, key=_distance_key)
+
+
+def map_stash_geometry_to_monitor(
+    stash_cfg: dict[str, Any],
+    target_monitor: tuple[int, int, int, int] | None,
+    monitors: list[tuple[int, int, int, int]] | None = None,
+) -> tuple[int, int, int, int]:
+    """Translate stash geometry from its calibration monitor to ``target_monitor``.
+
+    When the target monitor is unknown, the source monitor cannot be inferred, or
+    both monitors are the same, the original geometry is returned untouched.
+    """
+    cfg = stash_cfg if isinstance(stash_cfg, dict) else {}
+    x = _parse_int(cfg.get("x", 16))
+    if x is None:
+        x = 16
+    y = _parse_int(cfg.get("y", 160))
+    if y is None:
+        y = 160
+    w = _parse_int(cfg.get("width", 632))
+    if w is None:
+        w = 632
+    h = _parse_int(cfg.get("height", 632))
+    if h is None:
+        h = 632
+    w = max(120, w)
+    h = max(120, h)
+
+    source: tuple[int, int, int, int] | None = None
+    try:
+        raw_meta = [
+            cfg.get("monitor_x"),
+            cfg.get("monitor_y"),
+            cfg.get("monitor_width"),
+            cfg.get("monitor_height"),
+        ]
+        parsed_meta = [_parse_int(value) for value in raw_meta]
+        if all(value is not None for value in parsed_meta):
+            source = _coerce_rect(parsed_meta)
+    except Exception:
+        source = None
+    if source is None and monitors is not None:
+        try:
+            source = choose_monitor_for_rect((x, y, w, h), monitors)
+        except Exception:
+            source = None
+
+    target = _coerce_rect(target_monitor)
+    if target is None or source is None or source == target:
+        return (int(x), int(y), int(w), int(h))
+
+    tx, ty, tw, th = target
+    sx, sy, _sw, _sh = source
+    nx = tx + (x - sx)
+    ny = ty + (y - sy)
+    w = max(120, min(w, tw))
+    h = max(120, min(h, th))
+    max_x = tx + tw - w
+    if max_x < tx:
+        nx = tx
+    else:
+        nx = min(max(nx, tx), max_x)
+    max_y = ty + th - h
+    if max_y < ty:
+        ny = ty
+    else:
+        ny = min(max(ny, ty), max_y)
+    return (int(nx), int(ny), int(w), int(h))
+
+
+def monitor_metadata_for_rect(
+    rect: tuple[int, int, int, int],
+    monitors: list[tuple[int, int, int, int]] | None,
+) -> dict[str, int] | None:
+    """Return serializable metadata for the monitor associated with ``rect``."""
+    monitor = choose_monitor_for_rect(rect, monitors)
+    if monitor is None:
+        return None
+    mx, my, mw, mh = monitor
+    return {
+        "monitor_x": int(mx),
+        "monitor_y": int(my),
+        "monitor_width": int(mw),
+        "monitor_height": int(mh),
+    }
 
 
 def _truncate_to_width(text: str, max_width: float, measure: Callable[[str], float]) -> str:
@@ -1232,10 +1430,442 @@ def apply_no_activate(window: tk.Toplevel) -> None:
         pass
 
 
+# ---------------------------------------------------------------------------
+# Monitor detection and Path of Exile 2 window tracking
+# ---------------------------------------------------------------------------
+
+_GAME_EXECUTABLES = (
+    "pathofexile2.exe",
+    "pathofexilesteam.exe",
+    "pathofexile.exe",
+    "pathofexile2steam.exe",
+)
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def _parse_xrandr_monitors(output: str) -> list[tuple[int, int, int, int]]:
+    """Parse ``xrandr --listmonitors`` output into ``(x, y, w, h)`` rectangles."""
+    monitors: list[tuple[int, int, int, int]] = []
+    try:
+        pattern = re.compile(
+            r"(\d+)/\d+x(\d+)/\d+([+-]+\d+)([+-]+\d+)"
+        )
+        for line in str(output or "").splitlines():
+            if ":" not in line:
+                continue
+            match = pattern.search(line)
+            if match is None:
+                continue
+            try:
+                w = int(match.group(1))
+                h = int(match.group(2))
+                x = int(match.group(3).replace("+", ""))
+                y = int(match.group(4).replace("+", ""))
+            except (TypeError, ValueError):
+                continue
+            if w > 0 and h > 0:
+                monitors.append((x, y, w, h))
+    except Exception:
+        return []
+    return monitors
+
+
+def _list_monitors_xrandr() -> list[tuple[int, int, int, int]]:
+    if not IS_LINUX:
+        return []
+    try:
+        xrandr = shutil.which("xrandr")
+        if not xrandr:
+            return []
+        proc = subprocess.run(
+            [xrandr, "--listmonitors"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if proc.returncode != 0:
+            return []
+        return _parse_xrandr_monitors(proc.stdout or "")
+    except Exception:
+        return []
+
+
+def _list_monitors_windows() -> list[tuple[int, int, int, int]]:
+    if not IS_WINDOWS:
+        return []
+    monitors: list[tuple[int, int, int, int]] = []
+    try:
+        import ctypes.wintypes as wt
+
+        class _RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", wt.LONG),
+                ("top", wt.LONG),
+                ("right", wt.LONG),
+                ("bottom", wt.LONG),
+            ]
+
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wt.DWORD),
+                ("rcMonitor", _RECT),
+                ("rcWork", _RECT),
+                ("dwFlags", wt.DWORD),
+            ]
+
+        user32 = ctypes.windll.user32
+        monitor_enum_proc = ctypes.WINFUNCTYPE(
+            wt.BOOL,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(_RECT),
+            ctypes.c_ssize_t,
+        )
+        user32.EnumDisplayMonitors.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            monitor_enum_proc,
+            ctypes.c_ssize_t,
+        ]
+        user32.EnumDisplayMonitors.restype = wt.BOOL
+        user32.GetMonitorInfoW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_MONITORINFO),
+        ]
+        user32.GetMonitorInfoW.restype = wt.BOOL
+
+        def _callback(hmonitor: Any, _hdc: Any, _lprect: Any, _lparam: Any) -> int:
+            try:
+                info = _MONITORINFO()
+                info.cbSize = ctypes.sizeof(_MONITORINFO)
+                if user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)):
+                    rect = info.rcMonitor
+                    width = int(rect.right - rect.left)
+                    height = int(rect.bottom - rect.top)
+                    if width > 0 and height > 0:
+                        monitors.append(
+                            (int(rect.left), int(rect.top), width, height)
+                        )
+            except Exception:
+                pass
+            return 1
+
+        callback = monitor_enum_proc(_callback)
+        user32.EnumDisplayMonitors(None, None, callback, 0)
+        _keepalive = callback  # noqa: F841 - keep callback alive during the call
+    except Exception:
+        return []
+    return monitors
+
+
+def _process_executable_name(kernel32: Any, pid: int) -> str:
+    handle: Any = None
+    try:
+        handle = kernel32.OpenProcess(
+            _PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
+        )
+        if not handle:
+            return ""
+        buffer = ctypes.create_unicode_buffer(1024)
+        size = ctypes.c_ulong(1024)
+        if kernel32.QueryFullProcessImageNameW(
+            handle, 0, buffer, ctypes.byref(size)
+        ):
+            return os.path.basename(str(buffer.value)).strip().lower()
+    except Exception:
+        return ""
+    finally:
+        if handle:
+            try:
+                kernel32.CloseHandle(handle)
+            except Exception:
+                pass
+    return ""
+
+
+def _windows_handle_int(value: Any) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, int):
+        return value
+    raw = getattr(value, "value", None)
+    try:
+        return int(raw) if raw is not None else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _classify_game_window_title(title: str, is_foreground: bool) -> tuple[bool, bool]:
+    """Return (title_matches_game, should_inspect_window).
+
+    WaystoneOracle windows are always ignored. Only windows whose title
+    contains "path of exile" are inspected, plus the foreground window (to
+    catch a game process using an exotic title). Everything else is skipped
+    before any GetWindowRect / OpenProcess call.
+    """
+    title_lower = str(title or "").strip().lower()
+    compact_title = title_lower.replace(" ", "")
+    if "waystoneoracle" in compact_title:
+        return False, False
+    title_match = "path of exile" in title_lower
+    return title_match, bool(title_match or is_foreground)
+
+
+class _CtypesWindowsWindowApi:
+    """One-time Win32 ctypes setup reused across monitor polls."""
+
+    def __init__(self) -> None:
+        import ctypes.wintypes as wt
+
+        class _RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", wt.LONG),
+                ("top", wt.LONG),
+                ("right", wt.LONG),
+                ("bottom", wt.LONG),
+            ]
+
+        self._wt = wt
+        self._RECT = _RECT
+        self._user32 = ctypes.windll.user32
+        self._kernel32 = ctypes.windll.kernel32
+        self._enum_proc = ctypes.WINFUNCTYPE(
+            wt.BOOL, ctypes.c_void_p, ctypes.c_ssize_t
+        )
+        user32 = self._user32
+        kernel32 = self._kernel32
+        user32.EnumWindows.argtypes = [self._enum_proc, ctypes.c_ssize_t]
+        user32.EnumWindows.restype = wt.BOOL
+        user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        user32.IsWindowVisible.restype = wt.BOOL
+        user32.IsIconic.argtypes = [ctypes.c_void_p]
+        user32.IsIconic.restype = wt.BOOL
+        user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [
+            ctypes.c_void_p,
+            wt.LPWSTR,
+            ctypes.c_int,
+        ]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowRect.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_RECT),
+        ]
+        user32.GetWindowRect.restype = wt.BOOL
+        user32.GetWindowThreadProcessId.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(wt.DWORD),
+        ]
+        user32.GetWindowThreadProcessId.restype = wt.DWORD
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p,
+            wt.DWORD,
+            wt.LPWSTR,
+            ctypes.POINTER(wt.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = wt.BOOL
+
+    def get_foreground_window(self) -> int:
+        return _windows_handle_int(self._user32.GetForegroundWindow())
+
+    def enumerate_windows(self, callback: Any) -> None:
+        proc = self._enum_proc(callback)
+        self._user32.EnumWindows(proc, 0)
+        _keepalive = proc  # noqa: F841 - keep callback alive during the call
+
+    def is_window_visible(self, hwnd: Any) -> bool:
+        return bool(self._user32.IsWindowVisible(hwnd))
+
+    def is_window_iconic(self, hwnd: Any) -> bool:
+        return bool(self._user32.IsIconic(hwnd))
+
+    def get_window_text(self, hwnd: Any) -> str:
+        length = int(self._user32.GetWindowTextLengthW(hwnd))
+        if length <= 0:
+            return ""
+        buffer = ctypes.create_unicode_buffer(length + 1)
+        if self._user32.GetWindowTextW(hwnd, buffer, length + 1) > 0:
+            return str(buffer.value)
+        return ""
+
+    def get_window_rect(
+        self, hwnd: Any
+    ) -> tuple[int, int, int, int] | None:
+        rect = self._RECT()
+        if not self._user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        width = int(rect.right - rect.left)
+        height = int(rect.bottom - rect.top)
+        if width <= 0 or height <= 0:
+            return None
+        return (int(rect.left), int(rect.top), width, height)
+
+    def get_window_pid(self, hwnd: Any) -> int:
+        pid = self._wt.DWORD(0)
+        self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+
+    def process_executable_name(self, pid: int) -> str:
+        if int(pid) <= 0:
+            return ""
+        return _process_executable_name(self._kernel32, int(pid))
+
+
+_WINDOWS_WINDOW_API: Any = None
+
+
+def _get_windows_window_api() -> Any:
+    global _WINDOWS_WINDOW_API
+    if _WINDOWS_WINDOW_API is None:
+        _WINDOWS_WINDOW_API = _CtypesWindowsWindowApi()
+    return _WINDOWS_WINDOW_API
+
+
+def _enumerate_game_windows_with_api(
+    api: Any,
+) -> list[tuple[tuple[int, int, int, int], bool]]:
+    strong: list[tuple[tuple[int, int, int, int], bool]] = []
+    weak: list[tuple[tuple[int, int, int, int], bool]] = []
+    try:
+        foreground = _windows_handle_int(api.get_foreground_window())
+
+        def _callback(hwnd: Any, _lparam: Any) -> int:
+            try:
+                if not hwnd:
+                    return 1
+                if not api.is_window_visible(hwnd) or api.is_window_iconic(hwnd):
+                    return 1
+                title = api.get_window_text(hwnd)
+                hwnd_int = _windows_handle_int(hwnd)
+                is_foreground = hwnd_int != 0 and hwnd_int == foreground
+                title_match, should_inspect = _classify_game_window_title(
+                    title, is_foreground
+                )
+                if not should_inspect:
+                    return 1
+                window_rect = api.get_window_rect(hwnd)
+                if window_rect is None:
+                    return 1
+                exe = api.process_executable_name(api.get_window_pid(hwnd))
+                process_match = exe in _GAME_EXECUTABLES
+                if not (process_match or title_match):
+                    return 1
+                if process_match:
+                    strong.append((window_rect, is_foreground))
+                else:
+                    weak.append((window_rect, is_foreground))
+            except Exception:
+                pass
+            return 1
+
+        api.enumerate_windows(_callback)
+    except Exception:
+        return []
+    return strong if strong else weak
+
+
+def _enumerate_game_windows_windows() -> (
+    list[tuple[tuple[int, int, int, int], bool]]
+):
+    if not IS_WINDOWS:
+        return []
+    try:
+        api = _get_windows_window_api()
+        return _enumerate_game_windows_with_api(api)
+    except Exception:
+        return []
+
+
+def enumerate_game_windows() -> list[tuple[tuple[int, int, int, int], bool]]:
+    """List visible Path of Exile 2 windows as ``(rect, is_foreground)``."""
+    if IS_WINDOWS:
+        try:
+            return _enumerate_game_windows_windows()
+        except Exception:
+            return []
+    return []
+
+
+def list_monitors(root: Any = None) -> list[tuple[int, int, int, int]]:
+    """Best-effort list of monitor rectangles in physical screen coordinates."""
+    result: list[tuple[int, int, int, int]] = []
+    try:
+        if IS_WINDOWS:
+            result = _list_monitors_windows()
+        elif IS_LINUX:
+            result = _list_monitors_xrandr()
+    except Exception:
+        result = []
+    if result:
+        return result
+    try:
+        if root is not None:
+            width = int(root.winfo_screenwidth())
+            height = int(root.winfo_screenheight())
+            if width > 0 and height > 0:
+                return [(0, 0, width, height)]
+    except Exception:
+        pass
+    return [(0, 0, 1280, 800)]
+
+
+def detect_game_monitor(
+    root: Any = None,
+    monitors: list[tuple[int, int, int, int]] | None = None,
+) -> tuple[int, int, int, int] | None:
+    """Return the monitor currently showing Path of Exile 2, if any."""
+    try:
+        active_monitors = _valid_monitors(
+            monitors if monitors is not None else list_monitors(root)
+        )
+        if not active_monitors:
+            return None
+        windows = enumerate_game_windows()
+        candidates: list[tuple[tuple[int, int, int, int], bool]] = []
+        for entry in windows or []:
+            try:
+                raw_rect, is_foreground = entry
+            except Exception:
+                continue
+            rect = _coerce_rect(raw_rect)
+            if rect is None:
+                continue
+            candidates.append((rect, bool(is_foreground)))
+        if not candidates:
+            return None
+        foreground_rects = [rect for rect, is_fg in candidates if is_fg]
+        if foreground_rects:
+            return choose_monitor_for_rect(foreground_rects[0], active_monitors)
+        best_rect: tuple[int, int, int, int] | None = None
+        best_score = (-1, -1)
+        for rect, _is_fg in candidates:
+            intersection = max(
+                (rect_intersection_area(rect, monitor) for monitor in active_monitors),
+                default=0,
+            )
+            score = (intersection, rect[2] * rect[3])
+            if score > best_score:
+                best_score = score
+                best_rect = rect
+        if best_rect is None:
+            return None
+        return choose_monitor_for_rect(best_rect, active_monitors)
+    except Exception:
+        return None
+
+
 class StashOverlayWindow:
     """Click-through transparent grid overlay aligned over the PoE 2 stash tab."""
 
     HEADER_H = 18  # compact tab strip above the grid (never covers stash cells)
+    MONITOR_POLL_MS = 3000
 
     def __init__(self, root: tk.Tk, stash_cfg: dict[str, Any]) -> None:
         self.root = root
@@ -1254,6 +1884,9 @@ class StashOverlayWindow:
         self._redraw_scheduled = False
         self._redraw_after_id: str | None = None
         self._last_geometry: str | None = None
+        self._target_monitor: tuple[int, int, int, int] | None = None
+        self._header_h: int | None = None
+        self._monitor_after_id: str | None = None
 
     def _get_font(self, px: int, weight: str = "normal") -> tkfont.Font:
         key = (max(1, abs(int(px))), str(weight))
@@ -1343,18 +1976,43 @@ class StashOverlayWindow:
         self._last_geometry = None
         self._apply_geometry()
 
-    def _apply_geometry(self) -> None:
+    def _apply_geometry(self, force: bool = False) -> None:
         if self.win is None or not self.win.winfo_exists():
             return
-        x = int(self.stash_cfg.get("x", 16))
-        y = int(self.stash_cfg.get("y", 160))
-        w = max(120, int(self.stash_cfg.get("width", 632)))
-        h = max(120, int(self.stash_cfg.get("height", 632)))
-        header_h = clamp_header_offset(self.tabs, y, self.HEADER_H)
-        win_y = max(0, y - header_h)
+        try:
+            x = int(self.stash_cfg.get("x", 16))
+        except (TypeError, ValueError):
+            x = 16
+        try:
+            y = int(self.stash_cfg.get("y", 160))
+        except (TypeError, ValueError):
+            y = 160
+        try:
+            w = max(120, int(self.stash_cfg.get("width", 632)))
+        except (TypeError, ValueError):
+            w = 632
+        try:
+            h = max(120, int(self.stash_cfg.get("height", 632)))
+        except (TypeError, ValueError):
+            h = 632
+        monitors = list_monitors(getattr(self, "root", None))
+        target = detect_game_monitor(getattr(self, "root", None), monitors=monitors)
+        target = _coerce_rect(target)
+        self._target_monitor = target
+        if target is not None:
+            x, y, w, h = map_stash_geometry_to_monitor(
+                self.stash_cfg, target, monitors=monitors
+            )
+            local_y = y - int(target[1])
+            header_h = clamp_header_offset(self.tabs, max(0, local_y), self.HEADER_H)
+            win_y = max(int(target[1]), y - header_h)
+        else:
+            header_h = clamp_header_offset(self.tabs, y, self.HEADER_H)
+            win_y = max(0, y - header_h)
+        self._header_h = header_h
         # Grow upward when possible: the grid area stays pixel-aligned with the stash.
         geom = f"{w}x{h + header_h}+{x}+{win_y}"
-        if geom == self._last_geometry:
+        if not force and geom == self._last_geometry:
             return
         self.win.geometry(geom)
         self._last_geometry = geom
@@ -1362,6 +2020,70 @@ class StashOverlayWindow:
         apply_click_through(self.win)
         if IS_LINUX and self.canvas is not None:
             _apply_linux_canvas_shape(self.win, self.canvas)
+
+    def refresh_monitor(self) -> bool:
+        """Re-resolve the game monitor and reapply geometry if anything changed."""
+        win = getattr(self, "win", None)
+        if win is None:
+            return False
+        try:
+            if not win.winfo_exists():
+                return False
+        except Exception:
+            return False
+        previous_geometry = getattr(self, "_last_geometry", None)
+        previous_target = getattr(self, "_target_monitor", None)
+        self._apply_geometry()
+        current_geometry = getattr(self, "_last_geometry", None)
+        current_target = getattr(self, "_target_monitor", None)
+        return (
+            current_geometry != previous_geometry
+            or current_target != previous_target
+        )
+
+    def _cancel_monitor_poll(self) -> None:
+        after_id = getattr(self, "_monitor_after_id", None)
+        self._monitor_after_id = None
+        if after_id is None:
+            return
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        try:
+            root.after_cancel(after_id)
+        except Exception:
+            pass
+
+    def _schedule_monitor_poll(self) -> None:
+        if not getattr(self, "visible", False):
+            return
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        try:
+            self._monitor_after_id = root.after(
+                self.MONITOR_POLL_MS, self._poll_monitor_change
+            )
+        except Exception:
+            self._monitor_after_id = None
+
+    def _poll_monitor_change(self) -> None:
+        self._monitor_after_id = None
+        if not getattr(self, "visible", False):
+            return
+        try:
+            self.refresh_monitor()
+        except Exception:
+            pass
+        win = getattr(self, "win", None)
+        if win is None:
+            return
+        try:
+            exists = bool(win.winfo_exists())
+        except Exception:
+            exists = False
+        if exists and getattr(self, "visible", False):
+            self._schedule_monitor_poll()
 
     def update_config(self, stash_cfg: dict[str, Any]) -> None:
         self.stash_cfg = dict(stash_cfg)
@@ -1380,14 +2102,17 @@ class StashOverlayWindow:
         self.visible = True
         if self.win is not None:
             self.win.deiconify()
-            self._apply_geometry()
+            self._apply_geometry(force=True)
             apply_click_through(self.win)
             self._cancel_scheduled_redraw()
             self._redraw_now()
+            self._cancel_monitor_poll()
+            self._schedule_monitor_poll()
 
     def hide(self) -> None:
         self.visible = False
         self._cancel_scheduled_redraw()
+        self._cancel_monitor_poll()
         if self.win is not None and self.win.winfo_exists():
             self.win.withdraw()
 
@@ -1542,9 +2267,11 @@ class StashOverlayWindow:
         h = max(120, int(self.stash_cfg.get("height", 632)))
         cell_w = w / float(cells)
         cell_h = h / float(cells)
-        header_h = clamp_header_offset(
-            self.tabs, int(self.stash_cfg.get("y", 160)), self.HEADER_H
-        )
+        header_h = getattr(self, "_header_h", None)
+        if header_h is None:
+            header_h = clamp_header_offset(
+                self.tabs, int(self.stash_cfg.get("y", 160)), self.HEADER_H
+            )
         oy = header_h
 
         if self.tabs and header_h > 0:
@@ -1646,11 +2373,14 @@ class StashOverlayWindow:
 
     def destroy(self) -> None:
         self._cancel_scheduled_redraw()
+        self._cancel_monitor_poll()
         if self.win is not None and self.win.winfo_exists():
             self.win.destroy()
         self.win = None
         self.canvas = None
         self._last_geometry = None
+        self._target_monitor = None
+        self._header_h = None
         self._font_cache.clear()
 
 
@@ -1679,6 +2409,16 @@ class CalibrationWindow:
         y = int(stash_cfg.get("y", 160))
         w = max(self.MIN_SIZE, int(stash_cfg.get("width", 632)))
         h = max(self.MIN_SIZE, int(stash_cfg.get("height", 632)))
+        try:
+            monitors = list_monitors(root)
+            target = detect_game_monitor(root, monitors=monitors)
+            if target is not None:
+                mapped_x, mapped_y, _mw, _mh = map_stash_geometry_to_monitor(
+                    stash_cfg, target, monitors=monitors
+                )
+                x, y = mapped_x, mapped_y
+        except Exception:
+            pass
         self.win.minsize(self.MIN_SIZE, self.MIN_SIZE)
         self.win.geometry(f"{w}x{h}+{x}+{y}")
 

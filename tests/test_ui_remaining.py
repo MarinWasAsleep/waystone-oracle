@@ -20,6 +20,7 @@ from waystone_oracle.gui import (
     CLIPBOARD_FIRST_POLL_MS,
     CLIPBOARD_POLL_INTERVAL_MS,
     ONBOARDING_DELAY_MS,
+    UI_QUEUE_POLL_MS,
     ProxyManagerDialog,
     WaystoneOracleApp,
     append_clipboard_history,
@@ -127,6 +128,81 @@ def _make_comp(listing_id: str, amount: float) -> ComparableListing:
         brick_mods=["brick mod"],
         price_chaos=amount,
     )
+
+
+_RUNTIME_CONFIG_BOOL_FLAGS = (
+    "auto_currency_rates",
+    "clipboard_watcher_enabled",
+    "start_with_windows",
+    "background_anchor_warmer_enabled",
+    "onboarding_completed",
+    "guide_onboarding_completed",
+    "setup_wizard_completed",
+    "multi_ip_enabled",
+    "multi_ip_sticky",
+    "multi_ip_parallel",
+    "live_check_allow_direct_fallback",
+    "warmer_use_isp_only",
+    "waystone_mod_count_filter",
+    "discord_watch_enabled",
+    "discord_include_sold",
+    "discord_require_non_corrupted",
+    "check_updates_on_startup",
+    "stash_scan_use_all_routes",
+)
+
+
+def _assert_runtime_config_file_is_compatible(path: Path) -> dict[str, Any]:
+    """Validate the local runtime config without pinning user-mutable values."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert isinstance(raw, dict)
+    normalized = normalize_config(raw)
+    assert isinstance(normalized, dict)
+
+    stash = raw["stash"]
+    assert isinstance(stash, dict)
+    assert stash.get("grid_type") in ("12x12", "24x24")
+    for key in ("x", "y", "width", "height"):
+        assert type(stash.get(key)) is int
+    assert isinstance(raw["thresholds"], dict)
+    assert isinstance(raw["egress_routes"], list)
+    assert isinstance(raw["inventory_overlay"], dict)
+    assert "toast_position" in raw
+    raw_toast = raw["toast_position"]
+    assert raw_toast is None or isinstance(raw_toast, dict)
+    for flag in _RUNTIME_CONFIG_BOOL_FLAGS:
+        assert type(raw[flag]) is bool
+
+    normalized_stash = normalized["stash"]
+    assert isinstance(normalized_stash, dict)
+    assert normalized_stash["grid_type"] in ("12x12", "24x24")
+    for key in ("x", "y", "width", "height"):
+        assert type(normalized_stash[key]) is int
+    assert isinstance(normalized["thresholds"], dict)
+    assert isinstance(normalized["egress_routes"], list)
+    assert isinstance(normalized["inventory_overlay"], dict)
+    normalized_toast = normalized["toast_position"]
+    assert isinstance(normalized_toast, dict)
+    for coord in ("x", "y"):
+        assert (
+            normalized_toast[coord] is None
+            or type(normalized_toast[coord]) is int
+        )
+    for flag in _RUNTIME_CONFIG_BOOL_FLAGS:
+        assert type(normalized[flag]) is bool
+    assert normalized["display_currency"] in ("auto", "chaos", "divine", "exalted")
+    assert isinstance(normalized["account_name"], str)
+
+    # Normalization must preserve existing user data, not force defaults.
+    assert normalized["egress_routes"] == raw["egress_routes"]
+    assert normalized["thresholds"] == raw["thresholds"]
+    assert normalized["inventory_overlay"] == raw["inventory_overlay"]
+    assert normalized["stash"] == raw["stash"]
+    if isinstance(raw.get("account_name"), str):
+        assert normalized["account_name"] == raw["account_name"]
+    if isinstance(raw.get("temp_tab_name"), str):
+        assert normalized["temp_tab_name"] == raw["temp_tab_name"]
+    return normalized
 
 
 def test_config_defaults_align_thresholds_and_new_keys() -> None:
@@ -287,46 +363,25 @@ def test_load_config_handles_corrupt_and_roundtrips(tmp_path: Path) -> None:
 
 def test_config_files_keep_existing_values_and_add_live_check_defaults() -> None:
     project = Path(__file__).resolve().parents[1]
-    names = ["config.example.json"]
-    if (project / "config.json").exists():
-        names.append("config.json")
-    for name in names:
-        raw = json.loads((project / name).read_text(encoding="utf-8"))
-        assert raw["live_check_fetch_ids"] == 10
-        assert raw["live_check_max_wait_seconds"] == 2.0
-        assert raw["live_check_allow_direct_fallback"] is True
-        assert raw["max_auto_searches_per_scan"] == 12
-        assert raw["comparables_fetch_ids"] == 10
-        assert raw["warmer_interval_seconds"] == 120
-        assert raw["warmer_refresh_fraction"] == 0.5
-        assert raw["warmer_max_anchors_per_pass"] == 3
-        assert raw["warmer_site_refresh_per_pass"] == 2
-        assert raw["warmer_site_max_age_hours"] == 12
-        assert raw["warmer_use_isp_only"] is True
-        assert isinstance(raw["stash_tabs"], list)
-        assert isinstance(raw["thresholds"], dict)
+    example_path = project / "config.example.json"
+    assert example_path.exists()
+    raw = json.loads(example_path.read_text(encoding="utf-8"))
+    assert raw["live_check_fetch_ids"] == 10
+    assert raw["live_check_max_wait_seconds"] == 2.0
+    assert raw["live_check_allow_direct_fallback"] is True
+    assert raw["max_auto_searches_per_scan"] == 12
+    assert raw["comparables_fetch_ids"] == 10
+    assert raw["warmer_interval_seconds"] == 120
+    assert raw["warmer_refresh_fraction"] == 0.5
+    assert raw["warmer_max_anchors_per_pass"] == 3
+    assert raw["warmer_site_refresh_per_pass"] == 2
+    assert raw["warmer_site_max_age_hours"] == 12
+    assert raw["warmer_use_isp_only"] is True
+    assert isinstance(raw["stash_tabs"], list)
+    assert isinstance(raw["thresholds"], dict)
     live_path = project / "config.json"
     if live_path.exists():
-        live = json.loads(live_path.read_text(encoding="utf-8"))
-        assert live["account_name"] == "ExampleAccount#0000"
-        assert live["display_currency"] == "chaos"
-        assert live["sell_threshold_chaos"] == 1.0
-        route_ids = [r.get("id") for r in live["egress_routes"]]
-        assert route_ids == ["isp-1", "isp-2", "isp-3", "direct"]
-        # Existing user values preserved alongside the quota defaults.
-        assert live["stash"]["x"] == 19 and live["stash"]["y"] == 163
-        assert live["stash"]["screen_width"] == 2560
-        assert live["thresholds"]["min_distinct_sellers"] == 3
-        assert live["multi_ip_enabled"] is True
-        assert live["global_min_spacing_seconds"] == 0.5
-        assert live["warmer_interval_seconds"] == 120
-        assert live["max_auto_searches_per_scan"] == 12
-        assert live["live_check_allow_direct_fallback"] is True
-        # Credentials/routes/thresholds preserved by config loading.
-        normalized_live = normalize_config(live)
-        assert normalized_live["egress_routes"] == live["egress_routes"]
-        assert normalized_live["thresholds"] == live["thresholds"]
-        assert normalized_live["inventory_overlay"] == live["inventory_overlay"]
+        _assert_runtime_config_file_is_compatible(live_path)
 
 
 def test_configured_tabs_do_not_resurrect_cleared_legacy_tab() -> None:
@@ -880,7 +935,7 @@ def test_clipboard_poll_interval_is_fast_and_exception_safe(
 ) -> None:
     import waystone_oracle.gui as gui_module
 
-    assert CLIPBOARD_POLL_INTERVAL_MS == 100
+    assert CLIPBOARD_POLL_INTERVAL_MS == 200
     assert CLIPBOARD_FIRST_POLL_MS == 150
     monkeypatch.setattr(gui_module, "get_clipboard_sequence_number", lambda: 7)
 
@@ -902,7 +957,7 @@ def test_clipboard_poll_interval_is_fast_and_exception_safe(
     app._report_ui_error = lambda *_args, **_kwargs: None
 
     app._poll_clipboard()
-    assert scheduled and scheduled[0][0] == 100
+    assert scheduled and scheduled[0][0] == CLIPBOARD_POLL_INTERVAL_MS
     assert scheduled[0][1] == app._poll_clipboard
 
 
@@ -2429,26 +2484,16 @@ def test_config_inventory_overlay_defaults_merge_and_validation() -> None:
         )
 
     project = Path(__file__).resolve().parents[1]
-    for name in ("config.example.json", "config.json"):
-        path = project / name
-        if not path.exists():
-            continue
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        inv_raw = payload["inventory_overlay"]
-        assert inv_raw["cols"] == 12 and inv_raw["rows"] == 5
-        assert inv_raw["x"] == 0 and inv_raw["y"] == 0
-        assert inv_raw["width"] == 0 and inv_raw["height"] == 0
+    example_path = project / "config.example.json"
+    assert example_path.exists()
+    payload = json.loads(example_path.read_text(encoding="utf-8"))
+    inv_raw = payload["inventory_overlay"]
+    assert inv_raw["cols"] == 12 and inv_raw["rows"] == 5
+    assert inv_raw["x"] == 0 and inv_raw["y"] == 0
+    assert inv_raw["width"] == 0 and inv_raw["height"] == 0
     live_path = project / "config.json"
     if live_path.exists():
-        live = json.loads(live_path.read_text(encoding="utf-8"))
-        assert live["account_name"] == "ExampleAccount#0000"
-        assert live["max_auto_searches_per_scan"] == 12
-        assert [r.get("id") for r in live["egress_routes"]] == [
-            "isp-1",
-            "isp-2",
-            "isp-3",
-            "direct",
-        ]
+        _assert_runtime_config_file_is_compatible(live_path)
 
 
 class _FakeInventoryCalibrationWindow:
@@ -2904,6 +2949,8 @@ def _warmer_app(
     app.pricer = pricer
     app.errors = []
     app._report_ui_error = lambda context, exc: app.errors.append(f"{context}:{exc}")
+    # Keep these warmer unit tests deterministic even when the game is focused.
+    app._game_is_foreground = lambda: False
     return app
 
 
@@ -3158,20 +3205,13 @@ def test_onboarding_config_defaults_normalization_and_files() -> None:
     assert cfg["warmer_interval_seconds"] == 180
 
     project = Path(__file__).resolve().parents[1]
-    example = json.loads((project / "config.example.json").read_text(encoding="utf-8"))
+    example_path = project / "config.example.json"
+    assert example_path.exists()
+    example = json.loads(example_path.read_text(encoding="utf-8"))
     assert example["onboarding_completed"] is False
     live_path = project / "config.json"
     if live_path.exists():
-        live = json.loads(live_path.read_text(encoding="utf-8"))
-        assert live["onboarding_completed"] is True
-        assert [r.get("id") for r in live["egress_routes"]] == [
-            "isp-1",
-            "isp-2",
-            "isp-3",
-            "direct",
-        ]
-        assert live["multi_ip_enabled"] is True
-        assert normalize_config(live)["onboarding_completed"] is True
+        _assert_runtime_config_file_is_compatible(live_path)
 
 
 def test_onboarding_decision_and_proxy_feedback_helpers() -> None:
@@ -3870,30 +3910,16 @@ def test_config_wave3_defaults_validation_clamp_and_files() -> None:
     assert valid["inventory_live_followup_delay_seconds"] == 180
 
     project = Path(__file__).resolve().parents[1]
-    for name in ("config.example.json", "config.json"):
-        path = project / name
-        if not path.exists():
-            continue
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        assert payload["waystone_mod_count_filter"] is False
-        assert payload["inventory_live_initial_batch"] == 12
-        assert payload["inventory_live_followup_batch"] == 3
-        assert payload["inventory_live_followup_delay_seconds"] == 60
+    example_path = project / "config.example.json"
+    assert example_path.exists()
+    payload = json.loads(example_path.read_text(encoding="utf-8"))
+    assert payload["waystone_mod_count_filter"] is False
+    assert payload["inventory_live_initial_batch"] == 12
+    assert payload["inventory_live_followup_batch"] == 3
+    assert payload["inventory_live_followup_delay_seconds"] == 60
     live_path = project / "config.json"
     if live_path.exists():
-        live = json.loads(live_path.read_text(encoding="utf-8"))
-        assert live["account_name"] == "ExampleAccount#0000"
-        assert live["display_currency"] == "chaos"
-        assert live["max_auto_searches_per_scan"] == 12
-        assert [r.get("id") for r in live["egress_routes"]] == [
-            "isp-1",
-            "isp-2",
-            "isp-3",
-            "direct",
-        ]
-        normalized = normalize_config(live)
-        assert normalized["egress_routes"] == live["egress_routes"]
-        assert normalized["inventory_overlay"] == live["inventory_overlay"]
+        _assert_runtime_config_file_is_compatible(live_path)
 
 
 def test_settings_save_persists_market_and_inventory_live_fields() -> None:
@@ -4474,36 +4500,23 @@ def test_discord_config_defaults_normalization_validation_and_preservation(
     assert reloaded["egress_routes"] == routes
 
     project = Path(__file__).resolve().parents[1]
-    for name in ("config.example.json", "config.json"):
-        payload = json.loads((project / name).read_text(encoding="utf-8"))
-        assert payload["discord_watch_enabled"] is False
-        assert payload["discord_channel_url"] == DISCORD_CHANNEL_URL
-        assert payload["discord_bot_token"] == ""
-        assert payload["discord_min_maps_per_divine"] == 15.0
-        assert payload["discord_include_sold"] is False
-        assert payload["discord_require_non_corrupted"] is False
-        assert payload["discord_poll_interval_seconds"] == 15
-        assert isinstance(payload["egress_routes"], list)
-        assert isinstance(payload["thresholds"], dict)
-        assert "toast_position" in payload
-        assert "inventory_overlay" in payload
+    example_path = project / "config.example.json"
+    assert example_path.exists()
+    payload = json.loads(example_path.read_text(encoding="utf-8"))
+    assert payload["discord_watch_enabled"] is False
+    assert payload["discord_channel_url"] == DISCORD_CHANNEL_URL
+    assert payload["discord_bot_token"] == ""
+    assert payload["discord_min_maps_per_divine"] == 15.0
+    assert payload["discord_include_sold"] is False
+    assert payload["discord_require_non_corrupted"] is False
+    assert payload["discord_poll_interval_seconds"] == 15
+    assert isinstance(payload["egress_routes"], list)
+    assert isinstance(payload["thresholds"], dict)
+    assert "toast_position" in payload
+    assert "inventory_overlay" in payload
     live_path = project / "config.json"
     if live_path.exists():
-        live = json.loads(live_path.read_text(encoding="utf-8"))
-        assert live["account_name"] == "ExampleAccount#0000"
-        assert live["display_currency"] == "chaos"
-        assert live["sell_threshold_chaos"] == 1.0
-        assert [r.get("id") for r in live["egress_routes"]] == [
-            "isp-1",
-            "isp-2",
-            "isp-3",
-            "direct",
-        ]
-        assert live["stash"]["x"] == 19 and live["stash"]["y"] == 163
-        assert live["onboarding_completed"] is True
-        normalized_live = normalize_config(live)
-        assert normalized_live["egress_routes"] == live["egress_routes"]
-        assert normalized_live["thresholds"] == live["thresholds"]
+        _assert_runtime_config_file_is_compatible(live_path)
 
 
 def test_discord_token_sanitizer_and_history_helpers() -> None:
@@ -5059,7 +5072,7 @@ def test_discord_deals_queue_toast_history_status_and_pending_when_loading(
         for item in app._settings_discord_history_list.items
     )
     # Drain reschedules itself.
-    assert app.root.after_calls and app.root.after_calls[-1][0] == 100
+    assert app.root.after_calls and app.root.after_calls[-1][0] == UI_QUEUE_POLL_MS
 
     # Single deal notice omits the multi-deal count line.
     single = _discord_deal(4, 80, 4, 20.0, author="Delta#4")
@@ -5405,17 +5418,21 @@ def test_discord_extension_config_defaults_normalization_and_live_files() -> Non
     assert cfg["custom_future_key"] == {"keep": True}
 
     project = Path(__file__).resolve().parents[1]
-    for name in ("config.example.json", "config.json"):
-        payload = json.loads((project / name).read_text(encoding="utf-8"))
-        assert payload["discord_watch_mode"] == "extension"
-        assert payload["discord_bridge_port"] == 8766
-        assert payload["discord_watch_enabled"] is False
-        assert payload["discord_bot_token"] == ""
-        assert payload["discord_channel_url"] == DISCORD_CHANNEL_URL
-        assert "egress_routes" in payload
-        assert "thresholds" in payload
-        assert "toast_position" in payload
-        assert "inventory_overlay" in payload
+    example_path = project / "config.example.json"
+    assert example_path.exists()
+    payload = json.loads(example_path.read_text(encoding="utf-8"))
+    assert payload["discord_watch_mode"] == "extension"
+    assert payload["discord_bridge_port"] == 8766
+    assert payload["discord_watch_enabled"] is False
+    assert payload["discord_bot_token"] == ""
+    assert payload["discord_channel_url"] == DISCORD_CHANNEL_URL
+    assert "egress_routes" in payload
+    assert "thresholds" in payload
+    assert "toast_position" in payload
+    assert "inventory_overlay" in payload
+    live_path = project / "config.json"
+    if live_path.exists():
+        _assert_runtime_config_file_is_compatible(live_path)
 
 
 def test_discord_extension_mode_lifecycle_starts_bridge_not_bot(

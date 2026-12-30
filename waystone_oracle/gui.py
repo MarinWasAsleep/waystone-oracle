@@ -169,7 +169,8 @@ _DISCORD_TOKEN_PATTERN = re.compile(
     r"(?:Bot\s+)?[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{20,}"
 )
 CLIPBOARD_FIRST_POLL_MS = 150
-CLIPBOARD_POLL_INTERVAL_MS = 100
+CLIPBOARD_POLL_INTERVAL_MS = 200
+UI_QUEUE_POLL_MS = 200
 AUTOSAVE_OK_TEXT = "Enregistré automatiquement ✓"
 AUTOSAVE_ERROR_TEXT = "Échec de l'enregistrement — voir cache/ui_errors.log"
 ONBOARDING_DELAY_MS = 400
@@ -177,6 +178,159 @@ PRODUCT_NOTE_TEXT = (
     "WaystoneOracle price les Waystones de ton onglet dump avant la vente via Ange "
     "(Merchant's Tab). Aucun suivi de ventes n'est effectué."
 )
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers for responsive sizing / wrapping layout (no Tk required)
+# ---------------------------------------------------------------------------
+
+
+def _coerce_finite_int(value: Any, fallback: int) -> int:
+    """Best-effort conversion to a finite int; invalid/non-finite -> fallback."""
+    if isinstance(value, bool):
+        return fallback
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return fallback
+    if not math.isfinite(num):
+        return fallback
+    return int(round(num))
+
+
+def compute_fitted_window_size(
+    screen_w: int,
+    screen_h: int,
+    desired_w: int,
+    desired_h: int,
+    *,
+    min_w: int = 640,
+    min_h: int = 480,
+    margin_w: int = 80,
+    margin_h: int = 120,
+) -> tuple[int, int]:
+    """Fit a window size inside the usable screen area.
+
+    The desired size is clamped to ``screen - margin`` (title bar / taskbar
+    headroom). It never goes below ``min_w``/``min_h`` unless the screen is
+    smaller than that minimum, in which case a safe fallback
+    ``max(320, screen - 20/80)`` is used. The result is always positive and
+    never exceeds the screen dimensions. Invalid or non-finite inputs fall
+    back to a sensible default screen (1280x720) or the minimum size.
+    """
+    sw = _coerce_finite_int(screen_w, 1280)
+    sh = _coerce_finite_int(screen_h, 720)
+    if sw <= 0:
+        sw = 1280
+    if sh <= 0:
+        sh = 720
+    minw = max(1, _coerce_finite_int(min_w, 640))
+    minh = max(1, _coerce_finite_int(min_h, 480))
+    mw = max(0, _coerce_finite_int(margin_w, 80))
+    mh = max(0, _coerce_finite_int(margin_h, 120))
+    dw = _coerce_finite_int(desired_w, 0)
+    dh = _coerce_finite_int(desired_h, 0)
+    if dw <= 0:
+        dw = minw
+    if dh <= 0:
+        dh = minh
+
+    def _fit(screen: int, desired: int, minimum: int, margin: int, safe_margin: int) -> int:
+        avail = screen - margin
+        if avail < minimum:
+            size = max(320, screen - safe_margin)
+        else:
+            size = max(minimum, min(desired, avail))
+        return max(1, min(int(size), int(screen)))
+
+    width = _fit(sw, dw, minw, mw, 20)
+    height = _fit(sh, dh, minh, mh, 80)
+    return width, height
+
+
+def wrap_flow_rows(
+    item_widths: list[int], available_width: int, hgap: int = 0
+) -> list[list[int]]:
+    """Distribute item indices into rows fitting ``available_width``.
+
+    Each index in ``range(len(item_widths))`` appears exactly once, in order.
+    An item wider than the available width is kept alone on its row. With an
+    empty list, returns ``[]``. With a non-positive available width, all
+    indices are returned on a single row (the real FlowFrame reflows once its
+    actual width is known).
+    """
+    if not item_widths:
+        return []
+    count = len(item_widths)
+    gap = max(0, _coerce_finite_int(hgap, 0))
+    avail = _coerce_finite_int(available_width, 0)
+    if avail <= 0:
+        return [list(range(count))]
+    rows: list[list[int]] = []
+    current: list[int] = []
+    current_width = 0
+    for idx, raw_width in enumerate(item_widths):
+        width = max(0, _coerce_finite_int(raw_width, 0))
+        if not current:
+            current = [idx]
+            current_width = width
+            continue
+        candidate = current_width + gap + width
+        if candidate <= avail:
+            current.append(idx)
+            current_width = candidate
+        else:
+            rows.append(current)
+            current = [idx]
+            current_width = width
+    if current:
+        rows.append(current)
+    return rows
+
+
+def center_window_on_screen(
+    root: Any, win: Any, width: int, height: int
+) -> tuple[int, int]:
+    """Center ``win`` on the screen and clamp its position to >= 0.
+
+    Returns the computed ``(x, y)``. Also applies ``win.geometry()`` when
+    possible. ``root`` (or ``win`` if root is None) is used to query the
+    screen size. Safe to call with fake objects in headless tests.
+    """
+    w = max(1, _coerce_finite_int(width, 640))
+    h = max(1, _coerce_finite_int(height, 480))
+    probe = root if root is not None else win
+    sw = 0
+    sh = 0
+    try:
+        sw = int(probe.winfo_screenwidth())
+        sh = int(probe.winfo_screenheight())
+    except Exception:
+        sw, sh = 0, 0
+    if sw <= 0:
+        sw = 1280
+    if sh <= 0:
+        sh = 720
+    x = max(0, (sw - w) // 2)
+    y = max(0, (sh - h) // 2)
+    if win is not None:
+        try:
+            win.geometry(f"{w}x{h}+{x}+{y}")
+        except Exception:
+            pass
+    return x, y
+
+
+def _query_screen_size(widget: Any) -> tuple[int, int]:
+    """Return ``(screen_w, screen_h)`` with a safe fallback for fake widgets."""
+    try:
+        sw = int(widget.winfo_screenwidth())
+        sh = int(widget.winfo_screenheight())
+        if sw > 0 and sh > 0:
+            return sw, sh
+    except Exception:
+        pass
+    return 1280, 720
 
 
 def get_clipboard_sequence_number() -> int:
@@ -641,83 +795,243 @@ def should_show_onboarding(
         return False
 
 
-ONBOARDING_GUIDE_STEPS: tuple[tuple[str, str], ...] = (
-    (
-        "Bienvenue dans WaystoneOracle",
-        (
-            "WaystoneOracle sert à trier et estimer les Waystones T15/T16 Corrupted "
-            "avant de les vendre via Ange (Merchant's Tab) — aucun suivi de ventes "
-            "n'est effectué.\n\n"
-            "L'application est 100 % lecture seule et conforme aux ToS : aucun clic "
-            "ni aucune touche n'est envoyé au jeu.\n\n"
-            "Chaque prix combine un palier, une fourchette et un niveau de confiance."
-        ),
-    ),
-    (
-        "1 · Configurer votre compte et vos onglets",
-        (
-            "Ouvrez ⚙ Paramètres pour renseigner votre nom de compte PoE 2 "
-            "(ex. Pseudo#1234), l'onglet cible (ex. ~price 1 mirror) et les onglets "
-            "à surveiller.\n\n"
-            "Le bouton « Détecter mes onglets » retrouve automatiquement vos onglets "
-            "de stash.\n\n"
-            "Les IP externes sont optionnelles : le mode direct fonctionne seul, et "
-            "vous pourrez en ajouter plus tard via « ＋ IP externes »."
-        ),
-    ),
-    (
-        "2 · Analyser vos Waystones",
-        (
-            "Cliquez sur « Analyser l'onglet » pour l'onglet actif, ou sur "
-            "« Tout analyser » pour parcourir séquentiellement tous les onglets "
-            "configurés.\n\n"
-            "Le scan met les items en cache persistant ; les passes suivantes font "
-            "une passe locale instantanée puis des recherches live ciblées (budget "
-            "par défaut : 12 par onglet).\n\n"
-            "Chaque recherche live applique toutes les stats présentes (Item Rarity, "
-            "Pack Size, Monster Rarity, Monster Effectiveness, Waystone Drop Chance) "
-            "ainsi que le tier, la rareté, la corruption et les revives."
-        ),
-    ),
-    (
-        "3 · Lire les prix et la confiance",
-        (
-            "Paliers : Gris < 1c (ou tier ≤ 14), Bleu 1–10c, Vert > 10c – < 20c, "
-            "Or ≥ 20c.\n\n"
-            "Niveaux de confiance : Fiable, À confirmer, Peu fiable — avec une "
-            "fourchette et le détail « Pourquoi ce prix ».\n\n"
-            "Un prix Peu fiable (badge « ? » / pointillés) mérite une vérification "
-            "live : utilisez « Vérifier ce waystone en live » ou « Ouvrir sur trade2 » "
-            "(même requête que l'estimation)."
-        ),
-    ),
-    (
-        "4 · Overlay, Ctrl+C et mises à jour",
-        (
-            "Calibrez l'overlay stash (grille 12x12 ou 24x24) : cadres, pastilles et "
-            "en-tête d'onglets sont click-through (Windows ou Linux X11/XWayland).\n\n"
-            "En jeu, Ctrl+C copie une waystone avancée → toast + vérification live. "
-            "Le survol d'inventaire automatique est réservé à Windows (désactivé sous "
-            "Linux).\n\n"
-            "Le bouton « ↻ MAJ » installe les mises à jour GitHub. Ce guide est "
-            "rouvrable via Paramètres → Maintenance → « Revoir le guide »."
-        ),
-    ),
+SETUP_WIZARD_STEP_COUNT = 5
+SETUP_WIZARD_STEP_TITLES: tuple[str, ...] = (
+    "Bienvenue",
+    "Compte & onglet",
+    "Connexion",
+    "Overlay",
+    "Récapitulatif",
 )
 
 
-def should_show_guide_onboarding(
-    config: dict[str, Any], start_minimized: bool, closing: bool
+def should_show_setup_onboarding(
+    config: Any, start_minimized: bool, closing: bool
 ) -> bool:
-    """True when a first-run user should see the getting-started guide."""
+    """True when a first-run user should see the interactive setup wizard."""
     if start_minimized or closing:
         return False
     try:
         if not isinstance(config, dict):
             return True
-        return not bool(config.get("guide_onboarding_completed", False))
+        return not bool(config.get("setup_wizard_completed", False))
     except Exception:
         return True
+
+
+def should_show_guide_onboarding(
+    config: Any, start_minimized: bool, closing: bool
+) -> bool:
+    """Backward-compatible alias of :func:`should_show_setup_onboarding`."""
+    return should_show_setup_onboarding(config, start_minimized, closing)
+
+
+def validate_setup_account_and_tab(account: str, tab: str) -> tuple[bool, str]:
+    """Validate the account name and target stash tab entered in the wizard."""
+    account_clean = account.strip() if isinstance(account, str) else ""
+    tab_clean = tab.strip() if isinstance(tab, str) else ""
+    if not account_clean:
+        return False, "Indiquez votre nom de compte PoE 2 (ex. Pseudo#1234)."
+    if not tab_clean:
+        return (
+            False,
+            "Choisissez un onglet de stash (ex. ~price 1 mirror) ou cliquez sur "
+            "« Détecter mes onglets ».",
+        )
+    return True, ""
+
+
+def _clean_setup_routes(routes: Any) -> list[dict[str, Any]]:
+    """Return a cleaned, deep-copied route list without adding any route."""
+    raw = list(routes) if isinstance(routes, (list, tuple)) else []
+    result: list[dict[str, Any]] = []
+    for item in raw:
+        if isinstance(item, dict):
+            result.append(copy.deepcopy(item))
+        elif isinstance(item, str):
+            text = item.strip()
+            if not text:
+                result.append({"id": "direct", "proxy": "", "priority": 10})
+            else:
+                result.append(
+                    {
+                        "id": f"route-{len(result) + 1}",
+                        "proxy": text,
+                        "priority": 1,
+                    }
+                )
+    return result
+
+
+def parse_setup_connection_choice(
+    mode: str, proxy_text: str, existing_routes: list[Any] | None
+) -> tuple[bool, str, list[dict[str, Any]]]:
+    """Resolve the wizard connection step without mutating config.
+
+    Existing external IP routes are always preserved unless the user explicitly
+    chooses to add more proxies.
+    """
+    try:
+        existing = _clean_setup_routes(existing_routes)
+        ext_count = proxy_setup.external_route_count(existing)
+    except Exception:
+        existing = []
+        ext_count = 0
+    mode_clean = mode.strip().lower() if isinstance(mode, str) else ""
+    if ext_count > 0 and mode_clean != "proxies":
+        try:
+            preserved, _added = proxy_setup.add_proxies_to_routes(existing, [])
+            return True, "", list(preserved)
+        except Exception:
+            return True, "", existing
+    if mode_clean == "proxies":
+        text = proxy_text if isinstance(proxy_text, str) else ""
+        try:
+            parsed = proxy_setup.parse_proxy_lines(text)
+        except Exception as exc:
+            return False, f"Impossible d'analyser les IP externes : {exc}", []
+        errors = list(getattr(parsed, "errors", None) or [])
+        if errors:
+            try:
+                feedback = format_proxy_parse_feedback(parsed)
+                details = format_proxy_parse_errors(parsed)
+            except Exception:
+                feedback = f"{len(errors)} erreur(s)"
+                details = "\n".join(str(err) for err in errors)
+            return (
+                False,
+                f"{feedback}\nCorrigez les erreurs avant de continuer :\n{details}",
+                [],
+            )
+        specs = list(getattr(parsed, "specs", None) or [])
+        if not specs:
+            return (
+                False,
+                "Collez au moins une IP externe, ou choisissez le mode direct.",
+                [],
+            )
+        try:
+            routes, _added = proxy_setup.add_proxies_to_routes(existing, specs)
+        except Exception as exc:
+            return False, f"Impossible de préparer les IP externes : {exc}", []
+        return True, "", list(routes)
+    if ext_count > 0:
+        return True, "", existing
+    return True, "", [{"id": "direct", "proxy": "", "priority": 10}]
+
+
+def apply_setup_config(
+    config: dict[str, Any],
+    *,
+    account: str,
+    tab: str,
+    grid_type: str,
+    routes: list[Any] | None,
+) -> tuple[bool, str]:
+    """Validate and apply the wizard choices to ``config`` (in place)."""
+    if not isinstance(config, dict):
+        return False, "Configuration invalide."
+    ok, message = validate_setup_account_and_tab(account, tab)
+    if not ok:
+        return False, message
+    account_clean = account.strip()
+    tab_clean = tab.strip()
+
+    grid_clean = grid_type.strip() if isinstance(grid_type, str) else ""
+    stash_raw = config.get("stash")
+    stash = copy.deepcopy(stash_raw) if isinstance(stash_raw, dict) else {}
+    if grid_clean not in ("12x12", "24x24"):
+        existing_grid = stash.get("grid_type")
+        grid_clean = (
+            existing_grid if existing_grid in ("12x12", "24x24") else "24x24"
+        )
+
+    tabs: list[str] = []
+    seen: set[str] = set()
+    raw_tabs = config.get("stash_tabs")
+    if isinstance(raw_tabs, list):
+        for item in raw_tabs:
+            if not isinstance(item, str):
+                continue
+            name = item.strip()
+            if name and name.lower() not in seen:
+                tabs.append(name)
+                seen.add(name.lower())
+    if tab_clean.lower() not in seen:
+        tabs.append(tab_clean)
+        seen.add(tab_clean.lower())
+
+    route_source: list[Any]
+    if isinstance(routes, (list, tuple)) and len(routes) > 0:
+        route_source = list(routes)
+    else:
+        route_source = [{"id": "direct", "proxy": "", "priority": 10}]
+
+    config["account_name"] = account_clean
+    config["temp_tab_name"] = tab_clean
+    config["stash_tabs"] = tabs
+    stash["grid_type"] = grid_clean
+    config["stash"] = stash
+    try:
+        proxy_setup.merge_routes_into_config(config, route_source)
+    except Exception as exc:
+        return False, f"Impossible d'appliquer les IP externes : {exc}"
+    config["setup_wizard_completed"] = True
+    config["guide_onboarding_completed"] = True
+    config["onboarding_completed"] = True
+    return True, ""
+
+
+def format_setup_connection_label(
+    mode: str, routes: list[Any] | None
+) -> str:
+    """Human-readable connection summary for the wizard recap."""
+    try:
+        count = proxy_setup.external_route_count(routes)
+    except Exception:
+        count = 0
+    if count > 0:
+        try:
+            summary = proxy_setup.external_route_summary(routes)
+            if summary:
+                return summary
+        except Exception:
+            pass
+        return f"{count} IP externe(s) configurée(s)"
+    return "Mode direct (simple)"
+
+
+def format_setup_summary_lines(
+    account: str,
+    tab: str,
+    connection_text: str,
+    grid_type: str,
+    open_calibrator: bool,
+) -> list[str]:
+    """Build the recap lines shown on the wizard's final step."""
+    account_clean = account.strip() if isinstance(account, str) else ""
+    tab_clean = tab.strip() if isinstance(tab, str) else ""
+    connection_clean = (
+        connection_text.strip()
+        if isinstance(connection_text, str) and connection_text.strip()
+        else "Mode direct (simple)"
+    )
+    grid_clean = grid_type.strip() if isinstance(grid_type, str) else ""
+    if grid_clean not in ("12x12", "24x24"):
+        grid_clean = "24x24"
+    calibration = (
+        "calibrateur d'overlay ouvert à la fin"
+        if open_calibrator
+        else "calibrateur à ouvrir plus tard via Paramètres → Maintenance → "
+        "« Recalibrer l'overlay »"
+    )
+    return [
+        f"Compte : {account_clean or '—'}",
+        f"Onglet cible : {tab_clean or '—'}",
+        f"Connexion : {connection_clean}",
+        f"Overlay : grille {grid_clean} — {calibration}",
+        "Ensuite : cliquez sur « Analyser » pour lancer votre première analyse.",
+    ]
 
 
 def _plural(count: int, singular: str, plural: str | None = None) -> str:
@@ -1652,7 +1966,7 @@ INVENTORY_TIMEOUT_WARNING_TEXT = (
 INVENTORY_IDLE_HIDE_SEC = 8.0
 INVENTORY_IDLE_TICK_MS = 500
 INVENTORY_TIMEOUT_WARNING_STREAK = 6
-HOTKEY_ACTION_POLL_MS = 80
+HOTKEY_ACTION_POLL_MS = 200
 INVENTORY_DEFAULT_REGION: dict[str, Any] = {
     "x": 0,
     "y": 0,
@@ -2024,10 +2338,20 @@ def format_scan_banner(
     tab: str,
     count: int,
     unverified: int,
+    finished: bool = False,
 ) -> str:
     tab_txt = f" — onglet « {tab} »" if tab else ""
     if in_progress:
         return f"Analyse en cours{tab_txt}..."
+    if finished and not restored and last_scan_at is not None:
+        age_txt = format_scan_age(max(0.0, now - last_scan_at))
+        if count > 0:
+            unv_txt = f"{unverified} peu fiable(s)" if unverified else "0 peu fiable"
+            return (
+                f"✅ ANALYSE TERMINÉE — {count} Waystone(s){tab_txt} · "
+                f"il y a {age_txt} · {unv_txt}"
+            )
+        return f"✅ ANALYSE TERMINÉE — aucun Waystone{tab_txt} · il y a {age_txt}"
     if last_scan_at is None:
         if count > 0 and restored:
             unv_txt = (
@@ -2053,6 +2377,53 @@ def format_scan_banner(
         f"{prefix} : {count} Waystone(s){tab_txt} · il y a {age_txt} · "
         f"{unv_txt}{restored_note}"
     )
+
+
+def format_scan_completion_summary(tab: str, count: int, unverified: int) -> str:
+    """Human-readable completion summary for a single-tab scan."""
+    try:
+        count_i = int(count)
+    except (TypeError, ValueError):
+        count_i = 0
+    try:
+        unverified_i = int(unverified)
+    except (TypeError, ValueError):
+        unverified_i = 0
+    clean_tab = str(tab or "").strip()
+    prefix = f"Onglet « {clean_tab} »" if clean_tab else "Onglet"
+    return (
+        f"{prefix} : {count_i} Waystone(s) classée(s) "
+        f"({unverified_i} peu fiable(s))."
+    )
+
+
+def format_scan_all_completion_summary(
+    completed: int,
+    total: int,
+    failed: int,
+    cancelled: bool,
+) -> tuple[str, str]:
+    """Return ``(toast_title, status_text)`` for a scan-all completion."""
+    try:
+        completed_i = max(0, int(completed))
+    except (TypeError, ValueError):
+        completed_i = 0
+    try:
+        total_i = max(0, int(total))
+    except (TypeError, ValueError):
+        total_i = 0
+    try:
+        failed_i = max(0, int(failed))
+    except (TypeError, ValueError):
+        failed_i = 0
+    summary = f"{completed_i}/{total_i} onglet(s) analysé(s)"
+    if failed_i > 0:
+        summary += f" · {failed_i} erreur(s)"
+    if cancelled:
+        return ("Analyse annulée", summary)
+    if failed_i > 0:
+        return ("⚠ Analyse terminée avec erreurs", summary)
+    return ("✅ Analyse terminée", summary)
 
 
 def format_restored_status(
@@ -2162,6 +2533,104 @@ def center_toplevel_over_root(win: tk.Toplevel, root: tk.Misc, width: int, heigh
             pass
 
 
+class FlowFrame(tk.Frame):
+    """Container that lays children left-to-right and wraps them onto rows.
+
+    Children are created with ``FlowFrame`` as parent and registered via
+    :meth:`add`. On every width change the frame reflows its children using
+    :func:`wrap_flow_rows`, so every control stays visible and clickable
+    regardless of the available width.
+    """
+
+    def __init__(self, master: Any = None, *, hgap: int = 6, vgap: int = 6, **kwargs: Any) -> None:
+        super().__init__(master, **kwargs)
+        self.flow_hgap = max(0, _coerce_finite_int(hgap, 6))
+        self.flow_vgap = max(0, _coerce_finite_int(vgap, 6))
+        self._flow_children: list[tk.Widget] = []
+        self._flow_pending = False
+        self._flow_last_width = -1
+        self.bind("<Configure>", self._on_flow_configure, add="+")
+
+    def add(self, widget: tk.Widget) -> tk.Widget:
+        """Register a child widget (created with this frame as parent)."""
+        if widget not in self._flow_children:
+            self._flow_children.append(widget)
+        self._schedule_flow_reflow()
+        return widget
+
+    def remove(self, widget: tk.Widget) -> None:
+        """Unregister a child widget (does not destroy it)."""
+        if widget in self._flow_children:
+            self._flow_children.remove(widget)
+            try:
+                widget.grid_forget()
+            except Exception:
+                pass
+            self._schedule_flow_reflow()
+
+    def _schedule_flow_reflow(self) -> None:
+        if self._flow_pending:
+            return
+        self._flow_pending = True
+        try:
+            self.after_idle(self._flow_reflow)
+        except Exception:
+            self._flow_pending = False
+            self._flow_reflow()
+
+    def _on_flow_configure(self, event: Any) -> None:
+        width = int(getattr(event, "width", 0) or 0)
+        if width == self._flow_last_width:
+            return
+        self._schedule_flow_reflow()
+
+    def _flow_reflow(self) -> None:
+        self._flow_pending = False
+        if not self._flow_children:
+            return
+        try:
+            width = int(self.winfo_width())
+        except Exception:
+            width = 0
+        if width <= 1:
+            try:
+                width = int(self.winfo_reqwidth())
+            except Exception:
+                width = 0
+        if width <= 0:
+            width = 640
+        self._flow_last_width = width
+        widths: list[int] = []
+        for widget in self._flow_children:
+            try:
+                req = int(widget.winfo_reqwidth())
+            except Exception:
+                req = 0
+            widths.append(max(0, req))
+        rows = wrap_flow_rows(widths, width, self.flow_hgap)
+        for widget in self._flow_children:
+            try:
+                widget.grid_forget()
+            except Exception:
+                pass
+        for row_idx, row in enumerate(rows):
+            for col_idx, child_idx in enumerate(row):
+                try:
+                    widget = self._flow_children[child_idx]
+                except IndexError:
+                    continue
+                try:
+                    widget.grid(
+                        row=row_idx,
+                        column=col_idx,
+                        sticky="w",
+                        padx=(0, self.flow_hgap),
+                        pady=(0, self.flow_vgap),
+                    )
+                except Exception:
+                    pass
+
+
 class ProxyManagerDialog:
     """Manage external IP routes: masked list, add via paste, delete external."""
 
@@ -2175,8 +2644,12 @@ class ProxyManagerDialog:
         self.win = tk.Toplevel(app.root)
         self.win.title("IP externes (proxies) — WaystoneOracle")
         self.win.configure(bg="#111827")
-        self.win.geometry(f"{self.WIDTH}x{self.HEIGHT}")
-        self.win.minsize(640, 580)
+        sw, sh = _query_screen_size(app.root)
+        self._fitted_w, self._fitted_h = compute_fitted_window_size(
+            sw, sh, self.WIDTH, self.HEIGHT, min_w=560, min_h=460, margin_w=80, margin_h=100
+        )
+        self.win.geometry(f"{self._fitted_w}x{self._fitted_h}")
+        self.win.minsize(min(560, self._fitted_w), min(420, self._fitted_h))
         self.win.transient(app.root)
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.win.bind("<Escape>", lambda _e: self.close())
@@ -2184,7 +2657,7 @@ class ProxyManagerDialog:
         self.var_status = tk.StringVar(value="")
         self._build()
         self.refresh()
-        center_toplevel_over_root(self.win, app.root, self.WIDTH, self.HEIGHT)
+        center_toplevel_over_root(self.win, app.root, self._fitted_w, self._fitted_h)
         try:
             self.win.grab_set()
         except tk.TclError:
@@ -2521,6 +2994,7 @@ class WaystoneOracleApp:
         self._closing = False
         self._last_clipboard_text = ""
         self._last_clipboard_seq = 0
+        self._route_status_cache: dict[str, Any] = {}
         self._hotkey_watcher: Any = None
         self._clipboard_gen = 0
         self._clipboard_history: list[dict[str, Any]] = []
@@ -2540,6 +3014,7 @@ class WaystoneOracleApp:
         self._updating_tree = False
         self._tree_row_cache: dict[str, tuple[Any, ...]] = {}
         self._last_banner_text = ""
+        self._last_banner_style: tuple[str, str] | None = None
         try:
             self._sell_threshold = sell_threshold_value(
                 float(self.config.get("sell_threshold_chaos", 0.0))
@@ -2552,6 +3027,8 @@ class WaystoneOracleApp:
         self._last_scan_at: float | None = None
         self._last_scan_restored = False
         self._last_scan_tab = ""
+        self._scan_completion_at: float | None = None
+        self._base_window_title: str = "WaystoneOracle"
         self._auto_show_overlay_on_scan_done = False
         self._overlay_user_hidden = False
         self._overlay_tabs_sig: tuple[Any, ...] | None = None
@@ -2561,14 +3038,37 @@ class WaystoneOracleApp:
         self._diagnostics_window: tk.Toplevel | None = None
         self._onboarding_window: tk.Toplevel | None = None
         self._onboarding_after_id: Any = None
-        self._guide_window: tk.Toplevel | None = None
-        self._guide_after_id: Any = None
-        self._guide_step_index = 0
-        self._guide_step_var: tk.StringVar | None = None
-        self._guide_title_var: tk.StringVar | None = None
-        self._guide_body_var: tk.StringVar | None = None
-        self._guide_prev_btn: tk.Button | None = None
-        self._guide_next_btn: tk.Button | None = None
+        self._setup_window: tk.Toplevel | None = None
+        self._setup_after_id: Any = None
+        self._setup_cal_after_id: Any = None
+        self._setup_step_index = 0
+        self._setup_open = False
+        self._setup_step_frames: list[Any] = []
+        self._setup_detect_in_progress = False
+        self._setup_detected_tabs: list[str] = []
+        self._setup_existing_routes: list[Any] = []
+        self._setup_has_existing_external = False
+        self._setup_routes: list[Any] | None = None
+        self._setup_status_label: Any = None
+        self._setup_detect_status_label: Any = None
+        self._setup_prev_btn: tk.Button | None = None
+        self._setup_next_btn: tk.Button | None = None
+        self._setup_skip_btn: tk.Button | None = None
+        self._setup_detect_btn: tk.Button | None = None
+        self._setup_detected_combo: Any = None
+        self._setup_proxy_frame: tk.Frame | None = None
+        self._setup_proxy_text: Any = None
+        self._setup_step_var: tk.StringVar | None = None
+        self._setup_status_var: tk.StringVar | None = None
+        self._setup_account_var: tk.StringVar | None = None
+        self._setup_tab_var: tk.StringVar | None = None
+        self._setup_detect_status_var: tk.StringVar | None = None
+        self._setup_detected_choice_var: tk.StringVar | None = None
+        self._setup_connection_var: tk.StringVar | None = None
+        self._setup_grid_var: tk.StringVar | None = None
+        self._setup_calibrate_var: tk.BooleanVar | None = None
+        self._setup_summary_var: tk.StringVar | None = None
+        self._setup_wrap_labels: list[Any] = []
         self._proxy_manager_window: tk.Toplevel | None = None
         self._proxy_manager_dialog: ProxyManagerDialog | None = None
         self._settings_tabs_list: tk.Listbox | None = None
@@ -2633,8 +3133,26 @@ class WaystoneOracleApp:
 
         self.root = tk.Tk()
         self.root.title("WaystoneOracle V2 — Table Locale & Bornes Monotones (PoE 2 v1.0)")
-        self.root.geometry("1160x700")
-        self.root.minsize(980, 600)
+        try:
+            self._base_window_title = str(
+                self.root.title() or "WaystoneOracle V2 — Table Locale & Bornes Monotones (PoE 2 v1.0)"
+            )
+        except Exception:
+            self._base_window_title = "WaystoneOracle V2 — Table Locale & Bornes Monotones (PoE 2 v1.0)"
+        _sw, _sh = _query_screen_size(self.root)
+        _win_w, _win_h = compute_fitted_window_size(
+            _sw,
+            _sh,
+            1320,
+            880,
+            min_w=780,
+            min_h=520,
+            margin_w=60,
+            margin_h=120,
+        )
+        self.root.minsize(min(780, _win_w), min(520, _win_h))
+        self.root.resizable(True, True)
+        center_window_on_screen(self.root, self.root, _win_w, _win_h)
         self.root.configure(bg="#0F172A")
         self.root.report_callback_exception = self._on_tk_exception
         self._auto_scale_stash_for_screen()
@@ -2676,7 +3194,9 @@ class WaystoneOracleApp:
         if start_minimized:
             self.root.iconify()
 
-        self._queue_after_id = self.root.after(100, self._drain_ui_queue)
+        self._queue_after_id = self.root.after(
+            UI_QUEUE_POLL_MS, self._drain_ui_queue
+        )
         self._clip_after_id = self.root.after(CLIPBOARD_FIRST_POLL_MS, self._poll_clipboard)
         # First idle cache check 15s after boot, then every `warmer_interval_seconds` (default 120s)
         self._warmer_after_id = self.root.after(15000, self._tick_anchor_warmer)
@@ -2684,15 +3204,12 @@ class WaystoneOracleApp:
         self._rates_after_id = self.root.after(1500, self._start_rates_refresh)
         # Live per-IP rate-limit status panel refresh
         self._routes_after_id = self.root.after(1000, self._tick_routes_status)
-        # First-run getting-started guide, then optional external IP onboarding
-        # (only when not minimized and not closing).
-        if should_show_guide_onboarding(self.config, start_minimized, self._closing):
-            self._guide_after_id = self.root.after(
-                ONBOARDING_DELAY_MS, self._maybe_show_guide_onboarding
-            )
-        elif should_show_onboarding(self.config, start_minimized, self._closing):
-            self._onboarding_after_id = self.root.after(
-                ONBOARDING_DELAY_MS, self._maybe_show_onboarding
+        # First-run interactive setup wizard (only when not minimized and not closing).
+        # The old external-IP onboarding wizard is no longer auto-scheduled: the
+        # setup wizard configures the connection and sets onboarding_completed.
+        if should_show_setup_onboarding(self.config, start_minimized, self._closing):
+            self._setup_after_id = self.root.after(
+                ONBOARDING_DELAY_MS, self._maybe_show_setup_onboarding
             )
         # Silent startup update check (opt-out via check_updates_on_startup).
         self._auto_update_after_id = self.root.after(4000, self._auto_check_updates)
@@ -2917,27 +3434,44 @@ class WaystoneOracleApp:
     def _open_onboarding_wizard(self) -> None:
         win = tk.Toplevel(self.root)
         self._onboarding_window = win
-        width, height = 760, 660
+        _sw, _sh = _query_screen_size(self.root)
+        width, height = compute_fitted_window_size(
+            _sw, _sh, 760, 660, min_w=560, min_h=420, margin_w=80, margin_h=100
+        )
         win.title("Bienvenue dans WaystoneOracle — IP externes (proxies)")
         win.configure(bg="#111827")
         win.geometry(f"{width}x{height}")
-        win.minsize(640, 560)
+        win.minsize(min(560, width), min(420, height))
         win.transient(self.root)
         win.protocol("WM_DELETE_WINDOW", self._onboarding_later)
         win.bind("<Escape>", lambda _e: self._onboarding_later())
 
         self._onboarding_status_var = tk.StringVar(value="")
+        footer = tk.Frame(win, bg="#111827", padx=18, pady=10)
+        footer.pack(fill=tk.X, side=tk.BOTTOM)
         body = tk.Frame(win, bg="#111827", padx=18, pady=14)
         body.pack(fill=tk.BOTH, expand=True)
-        tk.Label(
+        wrap_labels: list[tk.Label] = []
+
+        def _wrap_label(parent: tk.Misc, **kwargs: Any) -> tk.Label:
+            label = tk.Label(
+                parent,
+                wraplength=max(200, width - 48),
+                justify=tk.LEFT,
+                anchor="w",
+                **kwargs,
+            )
+            wrap_labels.append(label)
+            return label
+
+        _wrap_label(
             body,
             text="Bienvenue dans WaystoneOracle — IP externes (proxies)",
             bg="#111827",
             fg="#F8FAFC",
             font=("Segoe UI", 13, "bold"),
-            anchor="w",
         ).pack(fill=tk.X, pady=(0, 8))
-        tk.Label(
+        _wrap_label(
             body,
             text=(
                 "Les IP externes (proxies HTTP/HTTPS) permettent à l'application de répartir "
@@ -2948,19 +3482,13 @@ class WaystoneOracleApp:
             bg="#111827",
             fg="#CBD5E1",
             font=("Segoe UI", 9),
-            wraplength=710,
-            justify=tk.LEFT,
-            anchor="w",
         ).pack(fill=tk.X, pady=(0, 6))
-        tk.Label(
+        _wrap_label(
             body,
             text=PRODUCT_NOTE_TEXT,
             bg="#111827",
             fg="#FBBF24",
             font=("Segoe UI", 9, "bold"),
-            wraplength=710,
-            justify=tk.LEFT,
-            anchor="w",
         ).pack(fill=tk.X, pady=(0, 10))
 
         tk.Label(
@@ -2970,9 +3498,10 @@ class WaystoneOracleApp:
             fg="#F8FAFC",
             font=("Segoe UI", 10, "bold"),
             anchor="w",
+            justify=tk.LEFT,
         ).pack(fill=tk.X, pady=(0, 4))
         examples = str(getattr(proxy_setup, "PROXY_FORMAT_EXAMPLES", ""))
-        tk.Label(
+        _wrap_label(
             body,
             text=(
                 f"Formats acceptés :\n{examples}\n"
@@ -2983,10 +3512,20 @@ class WaystoneOracleApp:
             bg="#111827",
             fg="#94A3B8",
             font=("Segoe UI", 8),
-            wraplength=710,
-            justify=tk.LEFT,
-            anchor="w",
         ).pack(fill=tk.X, pady=(0, 6))
+
+        def _on_onboarding_body_configure(event: Any) -> None:
+            try:
+                wrap = max(200, int(event.width) - 40)
+            except Exception:
+                return
+            for label in wrap_labels:
+                try:
+                    label.configure(wraplength=wrap)
+                except Exception:
+                    pass
+
+        body.bind("<Configure>", _on_onboarding_body_configure)
 
         placeholder = (
             "Collez ici une ou plusieurs IP externes (une par ligne).\n"
@@ -3020,58 +3559,61 @@ class WaystoneOracleApp:
         self._onboarding_text.bind("<FocusOut>", _restore_placeholder)
         self._onboarding_placeholder = placeholder
 
-        self._onboarding_status_label = tk.Label(
+        self._onboarding_status_label = _wrap_label(
             body,
             textvariable=self._onboarding_status_var,
             bg="#111827",
             fg="#CBD5E1",
             font=("Segoe UI", 9),
-            wraplength=710,
-            justify=tk.LEFT,
-            anchor="w",
         )
         self._onboarding_status_label.pack(fill=tk.X, pady=(0, 8))
 
-        buttons = tk.Frame(body, bg="#111827")
+        buttons = FlowFrame(footer, bg="#111827", hgap=8, vgap=6)
         buttons.pack(fill=tk.X)
-        tk.Button(
-            buttons,
-            text="Ajouter ces IP et continuer",
-            bg="#F59E0B",
-            fg="#111827",
-            relief=tk.FLAT,
-            padx=14,
-            pady=6,
-            font=("Segoe UI", 10, "bold"),
-            cursor="hand2",
-            command=lambda: self._onboarding_apply_proxies(
-                self._onboarding_text_value()
-            ),
-        ).pack(side=tk.LEFT)
-        tk.Button(
-            buttons,
-            text="Continuer sans IP externe",
-            bg="#334155",
-            fg="#F8FAFC",
-            relief=tk.FLAT,
-            padx=12,
-            pady=6,
-            font=("Segoe UI", 9),
-            cursor="hand2",
-            command=self._onboarding_continue_direct,
-        ).pack(side=tk.LEFT, padx=(8, 0))
-        tk.Button(
-            buttons,
-            text="Plus tard",
-            bg="#1E293B",
-            fg="#CBD5E1",
-            relief=tk.FLAT,
-            padx=12,
-            pady=6,
-            font=("Segoe UI", 9),
-            cursor="hand2",
-            command=self._onboarding_later,
-        ).pack(side=tk.RIGHT)
+        buttons.add(
+            tk.Button(
+                buttons,
+                text="Ajouter ces IP et continuer",
+                bg="#F59E0B",
+                fg="#111827",
+                relief=tk.FLAT,
+                padx=14,
+                pady=6,
+                font=("Segoe UI", 10, "bold"),
+                cursor="hand2",
+                command=lambda: self._onboarding_apply_proxies(
+                    self._onboarding_text_value()
+                ),
+            )
+        )
+        buttons.add(
+            tk.Button(
+                buttons,
+                text="Continuer sans IP externe",
+                bg="#334155",
+                fg="#F8FAFC",
+                relief=tk.FLAT,
+                padx=12,
+                pady=6,
+                font=("Segoe UI", 9),
+                cursor="hand2",
+                command=self._onboarding_continue_direct,
+            )
+        )
+        buttons.add(
+            tk.Button(
+                buttons,
+                text="Plus tard",
+                bg="#1E293B",
+                fg="#CBD5E1",
+                relief=tk.FLAT,
+                padx=12,
+                pady=6,
+                font=("Segoe UI", 9),
+                cursor="hand2",
+                command=self._onboarding_later,
+            )
+        )
 
         center_toplevel_over_root(win, self.root, width, height)
         try:
@@ -3188,13 +3730,80 @@ class WaystoneOracleApp:
             except tk.TclError:
                 pass
 
-    def _maybe_show_guide_onboarding(self) -> None:
-        self._guide_after_id = None
-        if not should_show_guide_onboarding(
+    def _setup_is_open(self) -> bool:
+        flag = getattr(self, "_setup_open", None)
+        if flag is False:
+            return False
+        win = getattr(self, "_setup_window", None)
+        if win is not None:
+            try:
+                if not win.winfo_exists():
+                    return False
+            except Exception:
+                return False
+            return True
+        if flag is True:
+            return True
+        if hasattr(self, "_setup_detect_btn"):
+            return getattr(self, "_setup_detect_btn", None) is not None or bool(
+                getattr(self, "_setup_step_frames", None)
+            )
+        return False
+
+    def _setup_get_var_text(self, attr: str, default: str = "") -> str:
+        var = getattr(self, attr, None)
+        if var is None:
+            return default
+        try:
+            value = var.get()
+        except Exception:
+            return default
+        if value is None:
+            return default
+        try:
+            return str(value).strip()
+        except Exception:
+            return default
+
+    def _set_setup_status(self, text: str, ok: bool = True) -> None:
+        var = getattr(self, "_setup_status_var", None)
+        if var is not None:
+            try:
+                var.set(str(text or ""))
+            except Exception:
+                pass
+        label = getattr(self, "_setup_status_label", None)
+        if label is not None:
+            if not text:
+                color = "#94A3B8"
+            else:
+                color = "#4ADE80" if ok else "#F87171"
+            try:
+                label.configure(fg=color)
+            except Exception:
+                pass
+
+    def _set_setup_detect_status(self, text: str, ok: bool = True) -> None:
+        var = getattr(self, "_setup_detect_status_var", None)
+        if var is not None:
+            try:
+                var.set(str(text or ""))
+            except Exception:
+                pass
+        label = getattr(self, "_setup_detect_status_label", None)
+        if label is not None:
+            try:
+                label.configure(fg="#4ADE80" if ok else "#F87171")
+            except Exception:
+                pass
+
+    def _maybe_show_setup_onboarding(self) -> None:
+        self._setup_after_id = None
+        if not should_show_setup_onboarding(
             self.config, False, bool(getattr(self, "_closing", False))
         ):
             return
-        win = getattr(self, "_guide_window", None)
+        win = getattr(self, "_setup_window", None)
         if win is not None:
             try:
                 if win.winfo_exists():
@@ -3207,11 +3816,11 @@ class WaystoneOracleApp:
                     return
             except tk.TclError:
                 pass
-            self._guide_window = None
-        self._open_guide_onboarding()
+            self._setup_window = None
+        self._open_setup_onboarding()
 
-    def _open_guide_onboarding(self, start_index: int = 0) -> None:
-        existing = getattr(self, "_guide_window", None)
+    def _open_setup_onboarding(self, start_index: int = 0) -> None:
+        existing = getattr(self, "_setup_window", None)
         if existing is not None:
             try:
                 if existing.winfo_exists():
@@ -3221,75 +3830,118 @@ class WaystoneOracleApp:
                         existing.grab_set()
                     except tk.TclError:
                         pass
-                    self._guide_show_step(start_index)
+                    self._setup_show_step(start_index)
                     return
             except tk.TclError:
                 pass
-            self._guide_window = None
+            self._setup_window = None
 
-        width, height = 720, 560
+        config = getattr(self, "config", None)
+        if not isinstance(config, dict):
+            config = {}
+            self.config = config
+        raw_account = config.get("account_name")
+        account = raw_account.strip() if isinstance(raw_account, str) else ""
+        raw_tabs = config.get("stash_tabs")
+        stash_tabs: list[str] = []
+        if isinstance(raw_tabs, list):
+            for item in raw_tabs:
+                if isinstance(item, str) and item.strip():
+                    stash_tabs.append(item.strip())
+        raw_temp_tab = config.get("temp_tab_name")
+        temp_tab = raw_temp_tab.strip() if isinstance(raw_temp_tab, str) else ""
+        initial_tab = stash_tabs[0] if stash_tabs else (temp_tab or "~price 1 mirror")
+        raw_stash = config.get("stash")
+        stash = raw_stash if isinstance(raw_stash, dict) else {}
+        initial_grid = stash.get("grid_type")
+        if initial_grid not in ("12x12", "24x24"):
+            initial_grid = "24x24"
+        raw_routes = config.get("egress_routes")
+        existing_routes = (
+            copy.deepcopy(raw_routes) if isinstance(raw_routes, list) else []
+        )
+        try:
+            ext_count = proxy_setup.external_route_count(existing_routes)
+        except Exception:
+            ext_count = 0
+        self._setup_existing_routes = existing_routes
+        self._setup_has_existing_external = ext_count > 0
+        self._setup_routes = None
+        self._setup_step_index = 0
+        self._setup_open = True
+        self._setup_detect_in_progress = False
+        self._setup_detected_tabs = []
+
+        _sw, _sh = _query_screen_size(self.root)
+        width, height = compute_fitted_window_size(
+            _sw, _sh, 760, 620, min_w=560, min_h=440, margin_w=80, margin_h=100
+        )
         win = tk.Toplevel(self.root)
-        self._guide_window = win
-        win.title("Guide de démarrage — WaystoneOracle")
+        self._setup_window = win
+        win.title("Assistant de démarrage — WaystoneOracle")
         win.configure(bg="#111827")
         win.geometry(f"{width}x{height}")
-        win.minsize(620, 480)
+        win.minsize(min(560, width), min(440, height))
         win.transient(self.root)
-        win.protocol("WM_DELETE_WINDOW", self._guide_skip)
-        win.bind("<Escape>", lambda _e: self._guide_skip())
+        win.protocol("WM_DELETE_WINDOW", self._setup_skip)
+        win.bind("<Escape>", lambda _e: self._setup_skip())
 
-        self._guide_step_var = tk.StringVar(value="")
-        self._guide_title_var = tk.StringVar(value="")
-        self._guide_body_var = tk.StringVar(value="")
+        self._setup_step_var = tk.StringVar(value="")
+        self._setup_status_var = tk.StringVar(value="")
+        self._setup_status_label = None
+        self._setup_wrap_labels: list[Any] = []
+        self._setup_account_var = tk.StringVar(value=account)
+        self._setup_tab_var = tk.StringVar(value=initial_tab)
+        self._setup_detect_status_var = tk.StringVar(value="")
+        self._setup_detect_status_label = None
+        self._setup_detect_btn = None
+        self._setup_detected_combo = None
+        self._setup_detected_choice_var = tk.StringVar(value="")
+        self._setup_connection_var = tk.StringVar(
+            value=("existing" if ext_count > 0 else "direct")
+        )
+        self._setup_proxy_frame = None
+        self._setup_proxy_text = None
+        self._setup_grid_var = tk.StringVar(value=initial_grid)
+        self._setup_calibrate_var = tk.BooleanVar(value=True)
+        self._setup_summary_var = tk.StringVar(value="")
 
-        body = tk.Frame(win, bg="#111827", padx=22, pady=18)
-        body.pack(fill=tk.BOTH, expand=True)
-
-        header = tk.Frame(body, bg="#111827")
-        header.pack(fill=tk.X, pady=(0, 4))
+        header = tk.Frame(win, bg="#111827", padx=20, pady=10)
+        header.pack(fill=tk.X, side=tk.TOP)
         tk.Label(
             header,
-            text="Guide de démarrage",
+            text="Assistant de démarrage — WaystoneOracle",
             bg="#111827",
             fg="#F59E0B",
-            font=("Segoe UI", 9, "bold"),
+            font=("Segoe UI", 11, "bold"),
             anchor="w",
         ).pack(side=tk.LEFT)
         tk.Label(
             header,
-            textvariable=self._guide_step_var,
+            textvariable=self._setup_step_var,
             bg="#111827",
             fg="#94A3B8",
             font=("Segoe UI", 9),
             anchor="e",
         ).pack(side=tk.RIGHT)
 
-        tk.Label(
-            body,
-            textvariable=self._guide_title_var,
+        footer = tk.Frame(win, bg="#111827", padx=20, pady=10)
+        footer.pack(fill=tk.X, side=tk.BOTTOM)
+        self._setup_status_label = tk.Label(
+            footer,
+            textvariable=self._setup_status_var,
             bg="#111827",
-            fg="#F8FAFC",
-            font=("Segoe UI", 15, "bold"),
-            wraplength=660,
+            fg="#94A3B8",
+            font=("Segoe UI", 9),
+            wraplength=max(200, width - 64),
             justify=tk.LEFT,
             anchor="w",
-        ).pack(fill=tk.X, pady=(6, 12))
-
-        tk.Label(
-            body,
-            textvariable=self._guide_body_var,
-            bg="#111827",
-            fg="#CBD5E1",
-            font=("Segoe UI", 10),
-            wraplength=660,
-            justify=tk.LEFT,
-            anchor="nw",
-        ).pack(fill=tk.BOTH, expand=True)
-
-        buttons = tk.Frame(body, bg="#111827")
-        buttons.pack(fill=tk.X, pady=(12, 0))
-        tk.Button(
-            buttons,
+        )
+        self._setup_status_label.pack(fill=tk.X, pady=(0, 6))
+        button_row = tk.Frame(footer, bg="#111827")
+        button_row.pack(fill=tk.X)
+        self._setup_skip_btn = tk.Button(
+            button_row,
             text="Passer",
             bg="#1E293B",
             fg="#CBD5E1",
@@ -3298,10 +3950,11 @@ class WaystoneOracleApp:
             pady=6,
             font=("Segoe UI", 9),
             cursor="hand2",
-            command=self._guide_skip,
-        ).pack(side=tk.LEFT)
-        self._guide_next_btn = tk.Button(
-            buttons,
+            command=self._setup_skip,
+        )
+        self._setup_skip_btn.pack(side=tk.LEFT)
+        self._setup_next_btn = tk.Button(
+            button_row,
             text="Suivant",
             bg="#F59E0B",
             fg="#111827",
@@ -3310,11 +3963,11 @@ class WaystoneOracleApp:
             pady=6,
             font=("Segoe UI", 10, "bold"),
             cursor="hand2",
-            command=self._guide_next,
+            command=self._setup_next,
         )
-        self._guide_next_btn.pack(side=tk.RIGHT)
-        self._guide_prev_btn = tk.Button(
-            buttons,
+        self._setup_next_btn.pack(side=tk.RIGHT, padx=(8, 0))
+        self._setup_prev_btn = tk.Button(
+            button_row,
             text="Précédent",
             bg="#334155",
             fg="#F8FAFC",
@@ -3323,10 +3976,376 @@ class WaystoneOracleApp:
             pady=6,
             font=("Segoe UI", 9),
             cursor="hand2",
-            command=self._guide_previous,
+            command=self._setup_previous,
         )
-        self._guide_prev_btn.pack(side=tk.RIGHT, padx=(0, 8))
+        self._setup_prev_btn.pack(side=tk.RIGHT)
 
+        body_holder = tk.Frame(win, bg="#111827")
+        body_holder.pack(fill=tk.BOTH, expand=True)
+        canvas = tk.Canvas(body_holder, bg="#111827", highlightthickness=0, bd=0)
+        scrollbar = ttk.Scrollbar(
+            body_holder, orient=tk.VERTICAL, command=canvas.yview
+        )
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        inner = tk.Frame(canvas, bg="#111827", padx=22, pady=16)
+        window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        initial_wrap = max(180, width - 96)
+
+        def _apply_setup_wrap(wrap_width: int) -> None:
+            wrap = max(180, int(wrap_width))
+            for widget in list(getattr(self, "_setup_wrap_labels", [])):
+                try:
+                    widget.configure(wraplength=wrap)
+                except Exception:
+                    pass
+            try:
+                if self._setup_status_label is not None:
+                    self._setup_status_label.configure(wraplength=wrap + 12)
+            except Exception:
+                pass
+
+        def _fit_width(event: Any) -> None:
+            try:
+                canvas_width = int(event.width)
+            except Exception:
+                return
+            inner_width = max(200, canvas_width - 8)
+            try:
+                canvas.itemconfigure(window_id, width=inner_width)
+            except Exception:
+                pass
+            _apply_setup_wrap(inner_width - 44)
+
+        def _sync_scroll(_event: Any = None) -> None:
+            try:
+                canvas.configure(scrollregion=canvas.bbox("all"))
+            except Exception:
+                pass
+
+        inner.bind("<Configure>", _sync_scroll)
+        canvas.bind("<Configure>", _fit_width)
+
+        def _make_label(parent: Any, **kwargs: Any) -> tk.Label:
+            kwargs.setdefault("bg", "#111827")
+            kwargs.setdefault("fg", "#CBD5E1")
+            kwargs.setdefault("font", ("Segoe UI", 10))
+            kwargs.setdefault("justify", tk.LEFT)
+            kwargs.setdefault("anchor", "w")
+            kwargs["wraplength"] = initial_wrap
+            label = tk.Label(parent, **kwargs)
+            self._setup_wrap_labels.append(label)
+            return label
+
+        self._setup_step_frames = []
+
+        def _add_step() -> tk.Frame:
+            frame = tk.Frame(inner, bg="#111827")
+            self._setup_step_frames.append(frame)
+            return frame
+
+        # Step 1 — Bienvenue
+        s1 = _add_step()
+        _make_label(
+            s1,
+            text="Bienvenue dans WaystoneOracle",
+            fg="#F8FAFC",
+            font=("Segoe UI", 15, "bold"),
+        ).pack(fill=tk.X, pady=(0, 10))
+        _make_label(
+            s1,
+            text=(
+                "WaystoneOracle trie et estime les Waystones T15/T16 Corrupted avant "
+                "leur vente via Ange (Merchant's Tab). Aucun suivi de ventes n'est "
+                "effectué."
+            ),
+        ).pack(fill=tk.X, pady=(0, 8))
+        _make_label(
+            s1,
+            text=(
+                "L'application est 100 % lecture seule et conforme aux ToS : aucun "
+                "clic ni aucune touche n'est envoyé au jeu. Chaque prix combine un "
+                "palier, une fourchette et un niveau de confiance."
+            ),
+        ).pack(fill=tk.X, pady=(0, 8))
+        _make_label(
+            s1,
+            text=(
+                "Cet assistant configure en environ 1 minute votre compte, votre "
+                "onglet cible, votre connexion (directe ou IP externes) et l'overlay. "
+                "Cliquez sur « Suivant » pour commencer."
+            ),
+        ).pack(fill=tk.X, pady=(0, 8))
+
+        # Step 2 — Compte & onglet
+        s2 = _add_step()
+        _make_label(
+            s2,
+            text="Compte & onglet",
+            fg="#F8FAFC",
+            font=("Segoe UI", 15, "bold"),
+        ).pack(fill=tk.X, pady=(0, 10))
+        _make_label(
+            s2,
+            text=(
+                "Indiquez votre nom de compte PoE 2 et l'onglet de stash cible à "
+                "analyser. Vous pourrez modifier ces valeurs plus tard dans Paramètres."
+            ),
+        ).pack(fill=tk.X, pady=(0, 10))
+        _make_label(
+            s2,
+            text="Nom de compte PoE 2 (ex. Pseudo#1234)",
+            fg="#E2E8F0",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(fill=tk.X)
+        tk.Entry(
+            s2,
+            textvariable=self._setup_account_var,
+            bg="#0F172A",
+            fg="#F8FAFC",
+            insertbackground="#F8FAFC",
+            relief=tk.FLAT,
+            font=("Segoe UI", 10),
+        ).pack(fill=tk.X, ipady=5, pady=(2, 10))
+        _make_label(
+            s2,
+            text="Onglet cible (ex. ~price 1 mirror)",
+            fg="#E2E8F0",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(fill=tk.X)
+        tk.Entry(
+            s2,
+            textvariable=self._setup_tab_var,
+            bg="#0F172A",
+            fg="#F8FAFC",
+            insertbackground="#F8FAFC",
+            relief=tk.FLAT,
+            font=("Segoe UI", 10),
+        ).pack(fill=tk.X, ipady=5, pady=(2, 10))
+        detect_row = tk.Frame(s2, bg="#111827")
+        detect_row.pack(fill=tk.X, pady=(0, 6))
+        self._setup_detect_btn = tk.Button(
+            detect_row,
+            text="Détecter mes onglets",
+            bg="#334155",
+            fg="#F8FAFC",
+            relief=tk.FLAT,
+            padx=12,
+            pady=5,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+            command=self._setup_detect_tabs,
+        )
+        self._setup_detect_btn.pack(side=tk.LEFT)
+        self._setup_detect_status_label = _make_label(
+            s2,
+            textvariable=self._setup_detect_status_var,
+            fg="#94A3B8",
+            font=("Segoe UI", 9),
+        )
+        self._setup_detect_status_label.pack(fill=tk.X, pady=(0, 6))
+        _make_label(
+            s2,
+            text=(
+                "Onglets détectés : choisissez-en un ci-dessous (ou saisissez-le "
+                "manuellement ci-dessus)."
+            ),
+            fg="#94A3B8",
+            font=("Segoe UI", 8),
+        ).pack(fill=tk.X, pady=(0, 2))
+        self._setup_detected_combo = ttk.Combobox(
+            s2,
+            textvariable=self._setup_detected_choice_var,
+            values=(),
+            state="disabled",
+            font=("Segoe UI", 9),
+        )
+        self._setup_detected_combo.pack(fill=tk.X, pady=(0, 4))
+        self._setup_detected_combo.bind(
+            "<<ComboboxSelected>>", self._on_setup_detected_tab_selected
+        )
+
+        # Step 3 — Connexion
+        s3 = _add_step()
+        _make_label(
+            s3,
+            text="Connexion",
+            fg="#F8FAFC",
+            font=("Segoe UI", 15, "bold"),
+        ).pack(fill=tk.X, pady=(0, 10))
+        if ext_count > 0:
+            _make_label(
+                s3,
+                text=(
+                    f"{ext_count} IP externe(s) déjà configurée(s) — elles seront "
+                    "conservées."
+                ),
+            ).pack(fill=tk.X, pady=(0, 8))
+            try:
+                route_summary = proxy_setup.external_route_summary(existing_routes)
+            except Exception:
+                route_summary = ""
+            if route_summary:
+                _make_label(
+                    s3,
+                    text=(
+                        f"Détail : {route_summary}. Vous pourrez les modifier plus tard "
+                        "via « ＋ IP externes » ou Paramètres."
+                    ),
+                    fg="#94A3B8",
+                    font=("Segoe UI", 9),
+                ).pack(fill=tk.X, pady=(0, 8))
+            self._setup_proxy_frame = None
+            self._setup_proxy_text = None
+        else:
+            _make_label(
+                s3,
+                text=(
+                    "Choisissez comment vous connecter à l'hôtel des ventes. Le mode "
+                    "direct fonctionne sans configuration ; les IP externes sont "
+                    "optionnelles et pourront être ajoutées plus tard."
+                ),
+            ).pack(fill=tk.X, pady=(0, 8))
+            choices = tk.Frame(s3, bg="#111827")
+            choices.pack(fill=tk.X, pady=(0, 4))
+            tk.Radiobutton(
+                choices,
+                text="Mode direct (simple et recommandé pour commencer)",
+                variable=self._setup_connection_var,
+                value="direct",
+                command=self._setup_on_connection_mode_change,
+                bg="#111827",
+                fg="#E2E8F0",
+                selectcolor="#1E293B",
+                activebackground="#111827",
+                activeforeground="#F8FAFC",
+                font=("Segoe UI", 9),
+                anchor="w",
+            ).pack(fill=tk.X, pady=2)
+            tk.Radiobutton(
+                choices,
+                text="Ajouter des IP externes maintenant (optionnel)",
+                variable=self._setup_connection_var,
+                value="proxies",
+                command=self._setup_on_connection_mode_change,
+                bg="#111827",
+                fg="#E2E8F0",
+                selectcolor="#1E293B",
+                activebackground="#111827",
+                activeforeground="#F8FAFC",
+                font=("Segoe UI", 9),
+                anchor="w",
+            ).pack(fill=tk.X, pady=2)
+            proxy_frame = tk.Frame(s3, bg="#111827")
+            self._setup_proxy_frame = proxy_frame
+            _make_label(
+                proxy_frame,
+                text=(
+                    "Collez une IP externe par ligne. Formats acceptés : "
+                    "IP:port:utilisateur:motdepasse, utilisateur:motdepasse@IP:port "
+                    "ou http://utilisateur:motdepasse@IP:port. Lignes vides et # ignorés."
+                ),
+                fg="#94A3B8",
+                font=("Segoe UI", 8),
+            ).pack(fill=tk.X, pady=(0, 4))
+            self._setup_proxy_text = scrolledtext.ScrolledText(
+                proxy_frame,
+                height=5,
+                bg="#0F172A",
+                fg="#F8FAFC",
+                insertbackground="#F8FAFC",
+                relief=tk.FLAT,
+                wrap=tk.WORD,
+                font=("Consolas", 9),
+            )
+            self._setup_proxy_text.pack(fill=tk.BOTH, expand=True)
+
+        # Step 4 — Overlay
+        s4 = _add_step()
+        _make_label(
+            s4,
+            text="Overlay",
+            fg="#F8FAFC",
+            font=("Segoe UI", 15, "bold"),
+        ).pack(fill=tk.X, pady=(0, 10))
+        _make_label(
+            s4,
+            text=(
+                "Choisissez la taille de la grille de votre onglet de stash. "
+                "L'overlay s'affiche sur l'écran du jeu et reste click-through "
+                "(aucun clic envoyé au jeu)."
+            ),
+        ).pack(fill=tk.X, pady=(0, 10))
+        grid_row = tk.Frame(s4, bg="#111827")
+        grid_row.pack(fill=tk.X, pady=(0, 10))
+        tk.Label(
+            grid_row,
+            text="Grille de l'onglet :",
+            bg="#111827",
+            fg="#E2E8F0",
+            font=("Segoe UI", 9),
+        ).pack(side=tk.LEFT, padx=(0, 10))
+        for grid_value in ("12x12", "24x24"):
+            tk.Radiobutton(
+                grid_row,
+                text=grid_value,
+                variable=self._setup_grid_var,
+                value=grid_value,
+                bg="#111827",
+                fg="#E2E8F0",
+                selectcolor="#1E293B",
+                activebackground="#111827",
+                activeforeground="#F8FAFC",
+                font=("Segoe UI", 9),
+            ).pack(side=tk.LEFT, padx=(0, 10))
+        tk.Checkbutton(
+            s4,
+            text="Ouvrir le calibrateur d'overlay à la fin (recommandé)",
+            variable=self._setup_calibrate_var,
+            bg="#111827",
+            fg="#E2E8F0",
+            selectcolor="#1E293B",
+            activebackground="#111827",
+            activeforeground="#F8FAFC",
+            font=("Segoe UI", 9),
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 8))
+        _make_label(
+            s4,
+            text=(
+                "Le calibrateur permet de positionner précisément l'overlay sur votre "
+                "écran de jeu. Vous pourrez le recalibrer à tout moment via Paramètres "
+                "→ Maintenance → « Recalibrer l'overlay » (raccourci Ctrl+Alt+C)."
+            ),
+            fg="#94A3B8",
+            font=("Segoe UI", 9),
+        ).pack(fill=tk.X)
+
+        # Step 5 — Récapitulatif
+        s5 = _add_step()
+        _make_label(
+            s5,
+            text="Récapitulatif",
+            fg="#F8FAFC",
+            font=("Segoe UI", 15, "bold"),
+        ).pack(fill=tk.X, pady=(0, 10))
+        _make_label(
+            s5,
+            text=(
+                "Vérifiez les informations ci-dessous. Cliquez sur « Terminer » pour "
+                "appliquer la configuration et enregistrer l'application."
+            ),
+        ).pack(fill=tk.X, pady=(0, 10))
+        self._setup_summary_var.set("")
+        _make_label(
+            s5,
+            textvariable=self._setup_summary_var,
+            fg="#E2E8F0",
+            font=("Segoe UI", 10),
+        ).pack(fill=tk.X, pady=(4, 0))
+
+        self._setup_on_connection_mode_change()
         center_toplevel_over_root(win, self.root, width, height)
         try:
             win.grab_set()
@@ -3334,35 +4353,267 @@ class WaystoneOracleApp:
             pass
         try:
             win.lift()
+            win.focus_force()
         except tk.TclError:
             pass
-        self._guide_show_step(start_index)
+        self._setup_show_step(start_index)
 
-    def _guide_show_step(self, index: int) -> None:
-        steps = ONBOARDING_GUIDE_STEPS
-        total = len(steps)
-        if total <= 0:
+    def _setup_on_connection_mode_change(self) -> None:
+        mode = self._setup_get_var_text("_setup_connection_var", "")
+        frame = getattr(self, "_setup_proxy_frame", None)
+        if frame is None:
             return
+        try:
+            if mode == "proxies":
+                frame.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
+            else:
+                frame.pack_forget()
+        except Exception:
+            pass
+
+    def _on_setup_detected_tab_selected(self, _event: Any = None) -> None:
+        combo = getattr(self, "_setup_detected_combo", None)
+        value = ""
+        if combo is not None:
+            try:
+                value = str(combo.get() or "").strip()
+            except Exception:
+                value = ""
+        if not value:
+            value = self._setup_get_var_text("_setup_detected_choice_var", "")
+        if value:
+            tab_var = getattr(self, "_setup_tab_var", None)
+            if tab_var is not None:
+                try:
+                    tab_var.set(value)
+                except Exception:
+                    pass
+
+    def _setup_detect_tabs(self) -> None:
+        if getattr(self, "_setup_detect_in_progress", False):
+            return
+        account = self._setup_get_var_text("_setup_account_var", "")
+        if not account:
+            self._set_setup_detect_status(
+                "Indiquez votre nom de compte PoE 2 avant de détecter vos onglets.",
+                False,
+            )
+            return
+        self._setup_detect_in_progress = True
+        btn = getattr(self, "_setup_detect_btn", None)
+        if btn is not None:
+            try:
+                btn.configure(state=tk.DISABLED)
+            except Exception:
+                pass
+        self._set_setup_detect_status("Détection des onglets publics…", True)
+
+        def worker() -> None:
+            try:
+                tabs = self.trade_client.list_stash_tabs(
+                    account_name=account,
+                    on_progress=lambda msg: self.ui_queue.put(
+                        ("setup_detect_progress", msg)
+                    ),
+                )
+                self.ui_queue.put(
+                    (
+                        "setup_tabs_detected",
+                        {"tabs": list(tabs or []), "error": ""},
+                    )
+                )
+            except Exception as exc:
+                self.ui_queue.put(
+                    ("setup_tabs_detected", {"tabs": [], "error": str(exc)})
+                )
+
+        threading.Thread(
+            target=worker, daemon=True, name="SetupTabsDetectWorker"
+        ).start()
+
+    def _on_setup_tabs_detected(self, payload: Any) -> None:
+        self._setup_detect_in_progress = False
+        btn = getattr(self, "_setup_detect_btn", None)
+        if btn is not None:
+            try:
+                btn.configure(state=tk.NORMAL)
+            except Exception:
+                pass
+        if not self._setup_is_open():
+            return
+        data = payload if isinstance(payload, dict) else {}
+        if not isinstance(payload, dict) and isinstance(payload, list):
+            data = {"tabs": payload, "error": ""}
+        error = str(data.get("error") or "").strip()
+        if error:
+            self._set_setup_detect_status(
+                f"Échec de la détection des onglets : {error}", False
+            )
+            return
+        raw_tabs = data.get("tabs")
+        if not isinstance(raw_tabs, (list, tuple)):
+            raw_tabs = []
+        unique: dict[str, str] = {}
+        for item in raw_tabs:
+            if not isinstance(item, str):
+                continue
+            name = item.strip()
+            if name and name.lower() not in unique:
+                unique[name.lower()] = name
+        clean = sorted(unique.values(), key=str.lower)
+        combo = getattr(self, "_setup_detected_combo", None)
+        if not clean:
+            if combo is not None:
+                try:
+                    combo.configure(values=(), state="disabled")
+                except Exception:
+                    pass
+            self._set_setup_detect_status(
+                "Aucun onglet public avec Waystones corrompues détecté pour ce "
+                "compte. Vérifiez que l'onglet est public, ou saisissez son nom "
+                "manuellement ci-dessus.",
+                False,
+            )
+            return
+        self._setup_detected_tabs = clean
+        current = self._setup_get_var_text("_setup_tab_var", "")
+        match = next(
+            (tab for tab in clean if tab.lower() == current.lower()),
+            None,
+        )
+        chosen = match if match is not None else clean[0]
+        if match is None:
+            tab_var = getattr(self, "_setup_tab_var", None)
+            if tab_var is not None:
+                try:
+                    tab_var.set(clean[0])
+                except Exception:
+                    pass
+        choice_var = getattr(self, "_setup_detected_choice_var", None)
+        if choice_var is not None:
+            try:
+                choice_var.set(chosen)
+            except Exception:
+                pass
+        if combo is not None:
+            try:
+                combo.configure(values=clean, state="readonly")
+            except Exception:
+                pass
+            setter = getattr(combo, "set", None)
+            if callable(setter):
+                try:
+                    setter(chosen)
+                except Exception:
+                    pass
+        self._set_setup_detect_status(
+            f"{len(clean)} onglet(s) détecté(s) — choisissez votre onglet cible "
+            "ci-dessus ou saisissez-le.",
+            True,
+        )
+
+    def _setup_connection_routes(self) -> tuple[bool, str, list[dict[str, Any]]]:
+        mode = self._setup_get_var_text("_setup_connection_var", "")
+        if not mode:
+            mode = (
+                "existing"
+                if getattr(self, "_setup_has_existing_external", False)
+                else "direct"
+            )
+        existing = getattr(self, "_setup_existing_routes", None)
+        if existing is None:
+            cfg = getattr(self, "config", None)
+            existing = cfg.get("egress_routes", []) if isinstance(cfg, dict) else []
+        proxy_text = ""
+        if mode == "proxies":
+            widget = getattr(self, "_setup_proxy_text", None)
+            if widget is not None:
+                try:
+                    proxy_text = str(widget.get("1.0", "end-1c") or "")
+                except Exception:
+                    try:
+                        proxy_text = str(widget.get("1.0", "end") or "")
+                    except Exception:
+                        proxy_text = ""
+        try:
+            return parse_setup_connection_choice(mode, proxy_text, existing)
+        except Exception as exc:
+            return False, f"Connexion invalide : {exc}", []
+
+    def _setup_connection_summary_text(self) -> str:
+        mode = self._setup_get_var_text("_setup_connection_var", "")
+        if not mode:
+            mode = (
+                "existing"
+                if getattr(self, "_setup_has_existing_external", False)
+                else "direct"
+            )
+        pending = getattr(self, "_setup_routes", None)
+        if pending is not None:
+            return format_setup_connection_label(mode, pending)
+        if mode == "proxies":
+            ok, _msg, routes = self._setup_connection_routes()
+            if ok:
+                return format_setup_connection_label("proxies", routes)
+            return "IP externes (à compléter)"
+        existing = getattr(self, "_setup_existing_routes", None)
+        if existing is None:
+            cfg = getattr(self, "config", None)
+            existing = (
+                cfg.get("egress_routes", []) if isinstance(cfg, dict) else []
+            )
+        return format_setup_connection_label(mode, existing)
+
+    def _update_setup_summary(self) -> None:
+        var = getattr(self, "_setup_summary_var", None)
+        if var is None:
+            return
+        account = self._setup_get_var_text("_setup_account_var", "")
+        tab = self._setup_get_var_text("_setup_tab_var", "")
+        grid = self._setup_get_var_text("_setup_grid_var", "24x24")
+        cal_var = getattr(self, "_setup_calibrate_var", None)
+        try:
+            calibrate = bool(cal_var.get()) if cal_var is not None else False
+        except Exception:
+            calibrate = False
+        lines = format_setup_summary_lines(
+            account,
+            tab,
+            self._setup_connection_summary_text(),
+            grid,
+            calibrate,
+        )
+        try:
+            var.set("\n".join(lines))
+        except Exception:
+            pass
+
+    def _setup_show_step(self, index: int) -> None:
+        total = SETUP_WIZARD_STEP_COUNT
         try:
             idx = int(index)
         except (TypeError, ValueError, OverflowError):
             idx = 0
         idx = max(0, min(total - 1, idx))
-        self._guide_step_index = idx
-        title, body = steps[idx]
-        step_text = f"Étape {idx + 1}/{total}"
-        for attr, value in (
-            ("_guide_step_var", step_text),
-            ("_guide_title_var", title),
-            ("_guide_body_var", body),
-        ):
-            var = getattr(self, attr, None)
-            if var is not None:
-                try:
-                    var.set(value)
-                except Exception:
-                    pass
-        prev_btn = getattr(self, "_guide_prev_btn", None)
+        self._setup_step_index = idx
+        step_var = getattr(self, "_setup_step_var", None)
+        if step_var is not None:
+            try:
+                step_var.set(
+                    f"Étape {idx + 1}/{total} — {SETUP_WIZARD_STEP_TITLES[idx]}"
+                )
+            except Exception:
+                pass
+        frames = getattr(self, "_setup_step_frames", None) or []
+        for frame_idx, frame in enumerate(frames):
+            try:
+                if frame_idx == idx:
+                    frame.pack(fill=tk.BOTH, expand=True)
+                else:
+                    frame.pack_forget()
+            except Exception:
+                pass
+        prev_btn = getattr(self, "_setup_prev_btn", None)
         if prev_btn is not None:
             try:
                 prev_btn.configure(
@@ -3371,43 +4622,80 @@ class WaystoneOracleApp:
                 )
             except Exception:
                 pass
-        next_btn = getattr(self, "_guide_next_btn", None)
+        next_btn = getattr(self, "_setup_next_btn", None)
         if next_btn is not None:
             try:
                 next_btn.configure(
                     state=tk.NORMAL,
-                    text=("Commencer" if idx == total - 1 else "Suivant"),
+                    text=("Terminer" if idx == total - 1 else "Suivant"),
                 )
             except Exception:
                 pass
+        self._set_setup_status("", True)
+        if idx == total - 1:
+            self._update_setup_summary()
 
-    def _guide_next(self) -> None:
-        total = len(ONBOARDING_GUIDE_STEPS)
+    def _setup_next(self) -> None:
+        total = SETUP_WIZARD_STEP_COUNT
         try:
-            idx = int(getattr(self, "_guide_step_index", 0) or 0)
+            idx = int(getattr(self, "_setup_step_index", 0) or 0)
         except (TypeError, ValueError, OverflowError):
             idx = 0
+        idx = max(0, min(total - 1, idx))
+        if idx == 1:
+            account = self._setup_get_var_text("_setup_account_var", "")
+            tab = self._setup_get_var_text("_setup_tab_var", "")
+            ok, message = validate_setup_account_and_tab(account, tab)
+            if not ok:
+                self._set_setup_status(message, False)
+                return
+            self._set_setup_status("", True)
+        elif idx == 2:
+            ok, message, routes = self._setup_connection_routes()
+            if not ok:
+                self._set_setup_status(message, False)
+                return
+            self._setup_routes = routes
+            self._set_setup_status("", True)
+        elif idx == 3:
+            grid = self._setup_get_var_text("_setup_grid_var", "")
+            if grid not in ("12x12", "24x24"):
+                cfg = getattr(self, "config", None)
+                stash = cfg.get("stash") if isinstance(cfg, dict) else {}
+                existing_grid = (
+                    stash.get("grid_type") if isinstance(stash, dict) else None
+                )
+                grid = (
+                    existing_grid
+                    if existing_grid in ("12x12", "24x24")
+                    else "24x24"
+                )
+                grid_var = getattr(self, "_setup_grid_var", None)
+                if grid_var is not None:
+                    try:
+                        grid_var.set(grid)
+                    except Exception:
+                        pass
+            self._set_setup_status("", True)
         if idx >= total - 1:
-            self._complete_guide_onboarding(skipped=False)
+            self._finish_setup()
         else:
-            self._guide_show_step(idx + 1)
+            self._setup_show_step(idx + 1)
 
-    def _guide_previous(self) -> None:
+    def _setup_previous(self) -> None:
         try:
-            idx = int(getattr(self, "_guide_step_index", 0) or 0)
+            idx = int(getattr(self, "_setup_step_index", 0) or 0)
         except (TypeError, ValueError, OverflowError):
             idx = 0
         if idx > 0:
-            self._guide_show_step(idx - 1)
+            self._setup_show_step(idx - 1)
 
-    def _guide_skip(self) -> None:
-        self._complete_guide_onboarding(skipped=True)
-
-    def _complete_guide_onboarding(self, *, skipped: bool = False) -> None:
+    def _setup_skip(self) -> None:
         config = getattr(self, "config", None)
         if not isinstance(config, dict):
             config = {}
             self.config = config
+        config["setup_wizard_completed"] = True
         config["guide_onboarding_completed"] = True
         save = getattr(self, "_save_config_safe", None)
         saved = False
@@ -3416,45 +4704,233 @@ class WaystoneOracleApp:
                 saved = bool(save())
             except Exception:
                 saved = False
-        close = getattr(self, "_close_guide_onboarding", None)
+        close = getattr(self, "_close_setup_onboarding", None)
         if callable(close):
             try:
                 close()
             except Exception:
                 pass
-        if skipped:
-            status = (
-                "Guide de démarrage passé — vous pouvez le revoir via "
-                "Paramètres → Maintenance → « Revoir le guide »."
-            )
-        else:
-            status = "Guide de démarrage terminé — bonne chasse !"
+        status = (
+            "Assistant de démarrage passé — vous pourrez le rouvrir via "
+            "Paramètres → Maintenance → « Revoir le guide »."
+        )
         if not saved:
             status += " (enregistrement config échoué)"
         try:
             self.var_status.set(status)
         except Exception:
             pass
-        if should_show_onboarding(
-            self.config, False, bool(getattr(self, "_closing", False))
+
+    def _finish_setup(self) -> None:
+        account = self._setup_get_var_text("_setup_account_var", "")
+        tab = self._setup_get_var_text("_setup_tab_var", "")
+        ok, message = validate_setup_account_and_tab(account, tab)
+        if not ok:
+            self._setup_show_step(1)
+            self._set_setup_status(message, False)
+            return
+        ok_conn, msg_conn, routes = self._setup_connection_routes()
+        if not ok_conn:
+            self._setup_show_step(2)
+            self._set_setup_status(msg_conn, False)
+            return
+        self._setup_routes = routes
+
+        grid = self._setup_get_var_text("_setup_grid_var", "")
+        config = getattr(self, "config", None)
+        if not isinstance(config, dict):
+            config = {}
+            self.config = config
+        if grid not in ("12x12", "24x24"):
+            stash = config.get("stash") if isinstance(config.get("stash"), dict) else {}
+            existing_grid = stash.get("grid_type")
+            grid = (
+                existing_grid
+                if existing_grid in ("12x12", "24x24")
+                else "24x24"
+            )
+        cal_var = getattr(self, "_setup_calibrate_var", None)
+        try:
+            calibrate = bool(cal_var.get()) if cal_var is not None else False
+        except Exception:
+            calibrate = False
+
+        old_config = copy.deepcopy(config)
+        ok_apply, message_apply = apply_setup_config(
+            config,
+            account=account,
+            tab=tab,
+            grid_type=grid,
+            routes=routes,
+        )
+        if not ok_apply:
+            self._set_setup_status(message_apply, False)
+            return
+        final_grid = str(
+            (config.get("stash") or {}).get("grid_type") or grid
+        )
+        for attr, value in (
+            ("var_account", account),
+            ("var_tab", tab),
+            ("var_grid", final_grid),
         ):
+            var = getattr(self, attr, None)
+            if var is not None:
+                try:
+                    var.set(value)
+                except Exception:
+                    pass
+        self._active_tab = tab
+        setter = getattr(self, "_set_active_tab", None)
+        if callable(setter):
             try:
-                root = getattr(self, "root", None)
-                if root is not None:
-                    self._onboarding_after_id = root.after(
-                        300, self._maybe_show_onboarding
-                    )
+                setter(tab, refresh_view=True)
             except Exception:
                 pass
+        for method_name in ("_rebuild_tab_buttons", "_sync_overlay_tabs"):
+            method = getattr(self, method_name, None)
+            if callable(method):
+                try:
+                    method()
+                except Exception:
+                    pass
+        overlay = getattr(self, "overlay", None)
+        if overlay is not None:
+            updater = getattr(overlay, "update_config", None)
+            if callable(updater):
+                try:
+                    updater(config.get("stash", {}))
+                except Exception:
+                    pass
+        apply_routes = getattr(self, "_apply_egress_routes_update", None)
+        ok_runtime = True
+        msg_runtime = ""
+        if callable(apply_routes):
+            try:
+                ok_runtime, msg_runtime = apply_routes(routes)
+            except Exception as exc:
+                ok_runtime, msg_runtime = (
+                    False,
+                    f"Impossible d'appliquer les IP externes : {exc}",
+                )
+        if not ok_runtime:
+            self.config = old_config
+            old_account = (
+                old_config.get("account_name", "")
+                if isinstance(old_config, dict)
+                else ""
+            )
+            old_tab = (
+                old_config.get("temp_tab_name", "")
+                if isinstance(old_config, dict)
+                else ""
+            )
+            old_stash = (
+                old_config.get("stash")
+                if isinstance(old_config, dict)
+                else {}
+            )
+            old_grid = (
+                old_stash.get("grid_type")
+                if isinstance(old_stash, dict)
+                else ""
+            )
+            for attr, value in (
+                ("var_account", str(old_account or "")),
+                ("var_tab", str(old_tab or "")),
+                ("var_grid", str(old_grid or "")),
+            ):
+                var = getattr(self, attr, None)
+                if var is not None:
+                    try:
+                        var.set(value)
+                    except Exception:
+                        pass
+            self._active_tab = str(old_tab or "").strip() or None
+            if overlay is not None:
+                updater = getattr(overlay, "update_config", None)
+                if callable(updater):
+                    try:
+                        updater(old_stash if isinstance(old_stash, dict) else {})
+                    except Exception:
+                        pass
+            self._set_setup_status(
+                str(msg_runtime or "Échec de l'application de la configuration."),
+                False,
+            )
+            return
 
-    def _close_guide_onboarding(self) -> None:
-        win = getattr(self, "_guide_window", None)
-        self._guide_window = None
-        self._guide_step_var = None
-        self._guide_title_var = None
-        self._guide_body_var = None
-        self._guide_prev_btn = None
-        self._guide_next_btn = None
+        close = getattr(self, "_close_setup_onboarding", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+        status = (
+            f"✅ Configuration terminée — compte « {account} », onglet « {tab} » "
+            "prêt. Cliquez sur « Analyser »."
+        )
+        try:
+            self.var_status.set(status)
+        except Exception:
+            pass
+        toast = getattr(self, "toast", None)
+        if toast is not None:
+            show_notice = getattr(toast, "show_notice", None)
+            if callable(show_notice):
+                try:
+                    show_notice(
+                        "✅ Configuration prête",
+                        [
+                            f"Compte : {account}",
+                            f"Onglet cible : {tab}",
+                            f"Grille overlay : {final_grid}",
+                            "Cliquez sur « Analyser » pour commencer.",
+                        ],
+                        duration_ms=5000,
+                        color="#22C55E",
+                    )
+                except Exception:
+                    pass
+        if calibrate:
+            root = getattr(self, "root", None)
+            if root is not None:
+                try:
+                    self._setup_cal_after_id = root.after(
+                        350, self._open_calibration
+                    )
+                except Exception:
+                    pass
+
+    def _close_setup_onboarding(self) -> None:
+        win = getattr(self, "_setup_window", None)
+        self._setup_window = None
+        self._setup_open = False
+        self._setup_detect_in_progress = False
+        self._setup_step_frames = []
+        self._setup_wrap_labels = []
+        for attr in (
+            "_setup_step_var",
+            "_setup_status_var",
+            "_setup_status_label",
+            "_setup_account_var",
+            "_setup_tab_var",
+            "_setup_detect_status_var",
+            "_setup_detect_status_label",
+            "_setup_detect_btn",
+            "_setup_detected_combo",
+            "_setup_detected_choice_var",
+            "_setup_connection_var",
+            "_setup_proxy_frame",
+            "_setup_proxy_text",
+            "_setup_grid_var",
+            "_setup_calibrate_var",
+            "_setup_summary_var",
+            "_setup_prev_btn",
+            "_setup_next_btn",
+            "_setup_skip_btn",
+        ):
+            setattr(self, attr, None)
         if win is not None:
             try:
                 win.grab_release()
@@ -3704,6 +5180,7 @@ class WaystoneOracleApp:
         """Display cached estimates/age for `tab`, or a clear empty state."""
         if not hasattr(self, "tree"):
             return
+        self._clear_scan_completion_state(update_banner=False)
         entry = get_cached_tab(self._tab_cache, tab) if tab else None
         if entry and entry.get("estimates"):
             estimates: list[PriceEstimate] = list(entry["estimates"])
@@ -4141,245 +5618,267 @@ class WaystoneOracleApp:
         header = tk.Frame(self.root, bg="#1E293B", padx=12, pady=8)
         header.pack(fill=tk.X)
 
-        row1 = tk.Frame(header, bg="#1E293B")
+        row1 = FlowFrame(header, bg="#1E293B", hgap=6, vgap=6)
         row1.pack(fill=tk.X)
 
-        tk.Label(
-            row1,
-            text="Onglet :",
-            bg="#1E293B",
-            fg="#CBD5E1",
-            font=("Segoe UI", 9),
-        ).pack(side=tk.LEFT, padx=(0, 4))
-        self._tab_selector_cb = ttk.Combobox(
-            row1,
-            textvariable=self.var_tab,
-            values=tabs,
-            width=24,
-            state="readonly" if tabs else "normal",
+        row1.add(
+            tk.Label(
+                row1,
+                text="Onglet :",
+                bg="#1E293B",
+                fg="#CBD5E1",
+                font=("Segoe UI", 9),
+            )
         )
-        self._tab_selector_cb.pack(side=tk.LEFT, padx=(0, 10))
+        self._tab_selector_cb = row1.add(
+            ttk.Combobox(
+                row1,
+                textvariable=self.var_tab,
+                values=tabs,
+                width=24,
+                state="readonly" if tabs else "normal",
+            )
+        )
         self._tab_selector_cb.bind("<<ComboboxSelected>>", self._on_active_tab_selected)
         self._tab_selector_cb.bind("<Return>", self._on_active_tab_selected)
 
-        self.btn_scan = tk.Button(
-            row1,
-            text="Analyser",
-            bg="#F59E0B",
-            fg="#111827",
-            relief=tk.FLAT,
-            padx=14,
-            pady=5,
-            font=("Segoe UI", 10, "bold"),
-            cursor="hand2",
-            command=self._start_tab_scan,
+        self.btn_scan = row1.add(
+            tk.Button(
+                row1,
+                text="Analyser",
+                bg="#F59E0B",
+                fg="#111827",
+                relief=tk.FLAT,
+                padx=14,
+                pady=5,
+                font=("Segoe UI", 10, "bold"),
+                cursor="hand2",
+                command=self._start_tab_scan,
+            )
         )
-        self.btn_scan.pack(side=tk.LEFT, padx=(0, 8))
 
-        self.btn_scan_all = tk.Button(
-            row1,
-            text="Tout analyser",
-            bg="#334155",
-            fg="#F8FAFC",
-            relief=tk.FLAT,
-            padx=12,
-            pady=5,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-            command=self._start_scan_all,
+        self.btn_scan_all = row1.add(
+            tk.Button(
+                row1,
+                text="Tout analyser",
+                bg="#334155",
+                fg="#F8FAFC",
+                relief=tk.FLAT,
+                padx=12,
+                pady=5,
+                font=("Segoe UI", 9, "bold"),
+                cursor="hand2",
+                command=self._start_scan_all,
+            )
         )
-        self.btn_scan_all.pack(side=tk.LEFT, padx=(0, 8))
 
-        self.btn_overlay = tk.Button(
-            row1,
-            text="Afficher l'overlay",
-            bg="#2563EB",
-            fg="#FFFFFF",
-            relief=tk.FLAT,
-            padx=12,
-            pady=5,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-            command=self._toggle_overlay,
+        self.btn_overlay = row1.add(
+            tk.Button(
+                row1,
+                text="Afficher l'overlay",
+                bg="#2563EB",
+                fg="#FFFFFF",
+                relief=tk.FLAT,
+                padx=12,
+                pady=5,
+                font=("Segoe UI", 9, "bold"),
+                cursor="hand2",
+                command=self._toggle_overlay,
+            )
         )
-        self.btn_overlay.pack(side=tk.LEFT, padx=(0, 8))
 
-        self.btn_inventory_hover = tk.Button(
-            row1,
-            text="Survol inventaire : OFF",
-            bg="#334155",
-            fg="#CBD5E1",
-            relief=tk.FLAT,
-            padx=10,
-            pady=5,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-            command=self._toggle_inventory_hover,
+        self.btn_proxy_manager = row1.add(
+            tk.Button(
+                row1,
+                text="＋ IP externes",
+                bg="#0F766E",
+                fg="#F0FDFA",
+                relief=tk.FLAT,
+                padx=10,
+                pady=5,
+                font=("Segoe UI", 9, "bold"),
+                cursor="hand2",
+                command=self._open_proxy_manager,
+            )
         )
-        self.btn_inventory_hover.pack(side=tk.LEFT, padx=(0, 6))
 
-        self.btn_inventory_clear = tk.Button(
-            row1,
-            text="Effacer inventaire",
-            bg="#1E293B",
-            fg="#94A3B8",
-            relief=tk.FLAT,
-            padx=8,
-            pady=5,
-            font=("Segoe UI", 8),
-            cursor="hand2",
-            command=self._clear_inventory_scan,
+        self.btn_update = row1.add(
+            tk.Button(
+                row1,
+                text="↻ MAJ",
+                bg="#334155",
+                fg="#F8FAFC",
+                relief=tk.FLAT,
+                padx=10,
+                pady=5,
+                font=("Segoe UI", 9, "bold"),
+                cursor="hand2",
+                command=self._manual_check_updates,
+            )
         )
-        self.btn_inventory_clear.pack(side=tk.LEFT, padx=(0, 6))
 
-        self.btn_inventory_calibrate = tk.Button(
-            row1,
-            text="Calibrer inventaire",
-            bg="#334155",
-            fg="#F8FAFC",
-            relief=tk.FLAT,
-            padx=8,
-            pady=5,
-            font=("Segoe UI", 8),
-            cursor="hand2",
-            command=self._open_inventory_calibration,
+        self.btn_settings = row1.add(
+            tk.Button(
+                row1,
+                text="⚙ Paramètres",
+                bg="#334155",
+                fg="#F8FAFC",
+                relief=tk.FLAT,
+                padx=12,
+                pady=5,
+                font=("Segoe UI", 9),
+                cursor="hand2",
+                command=self._open_settings,
+            )
         )
-        self.btn_inventory_calibrate.pack(side=tk.LEFT, padx=(0, 6))
 
-        self.btn_inventory_list = tk.Button(
-            row1,
-            text="Liste inventaire",
-            bg="#334155",
-            fg="#F8FAFC",
-            relief=tk.FLAT,
-            padx=8,
-            pady=5,
-            font=("Segoe UI", 8),
-            cursor="hand2",
-            command=self._open_inventory_list,
+        self.btn_inventory_hover = row1.add(
+            tk.Button(
+                row1,
+                text="Survol inventaire : OFF",
+                bg="#334155",
+                fg="#CBD5E1",
+                relief=tk.FLAT,
+                padx=10,
+                pady=5,
+                font=("Segoe UI", 9, "bold"),
+                cursor="hand2",
+                command=self._toggle_inventory_hover,
+            )
         )
-        self.btn_inventory_list.pack(side=tk.LEFT, padx=(0, 6))
 
-        self.btn_inventory_refine = tk.Button(
-            row1,
-            text="Affiner les incertains",
-            bg="#B45309",
-            fg="#FEF3C7",
-            relief=tk.FLAT,
-            padx=8,
-            pady=5,
-            font=("Segoe UI", 8, "bold"),
-            cursor="hand2",
-            command=self._refine_inventory_uncertain,
+        self.btn_inventory_clear = row1.add(
+            tk.Button(
+                row1,
+                text="Effacer inventaire",
+                bg="#1E293B",
+                fg="#94A3B8",
+                relief=tk.FLAT,
+                padx=8,
+                pady=5,
+                font=("Segoe UI", 8),
+                cursor="hand2",
+                command=self._clear_inventory_scan,
+            )
         )
-        self.btn_inventory_refine.pack(side=tk.LEFT, padx=(0, 8))
 
-        self.btn_settings = tk.Button(
-            row1,
-            text="⚙ Paramètres",
-            bg="#334155",
-            fg="#F8FAFC",
-            relief=tk.FLAT,
-            padx=12,
-            pady=5,
-            font=("Segoe UI", 9),
-            cursor="hand2",
-            command=self._open_settings,
+        self.btn_inventory_calibrate = row1.add(
+            tk.Button(
+                row1,
+                text="Calibrer inventaire",
+                bg="#334155",
+                fg="#F8FAFC",
+                relief=tk.FLAT,
+                padx=8,
+                pady=5,
+                font=("Segoe UI", 8),
+                cursor="hand2",
+                command=self._open_inventory_calibration,
+            )
         )
-        self.btn_settings.pack(side=tk.RIGHT)
 
-        self.btn_update = tk.Button(
-            row1,
-            text="↻ MAJ",
-            bg="#334155",
-            fg="#F8FAFC",
-            relief=tk.FLAT,
-            padx=10,
-            pady=5,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-            command=self._manual_check_updates,
+        self.btn_inventory_list = row1.add(
+            tk.Button(
+                row1,
+                text="Liste inventaire",
+                bg="#334155",
+                fg="#F8FAFC",
+                relief=tk.FLAT,
+                padx=8,
+                pady=5,
+                font=("Segoe UI", 8),
+                cursor="hand2",
+                command=self._open_inventory_list,
+            )
         )
-        self.btn_update.pack(side=tk.RIGHT, padx=(0, 6))
 
-        self.btn_proxy_manager = tk.Button(
-            row1,
-            text="＋ IP externes",
-            bg="#0F766E",
-            fg="#F0FDFA",
-            relief=tk.FLAT,
-            padx=10,
-            pady=5,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-            command=self._open_proxy_manager,
+        self.btn_inventory_refine = row1.add(
+            tk.Button(
+                row1,
+                text="Affiner les incertains",
+                bg="#B45309",
+                fg="#FEF3C7",
+                relief=tk.FLAT,
+                padx=8,
+                pady=5,
+                font=("Segoe UI", 8, "bold"),
+                cursor="hand2",
+                command=self._refine_inventory_uncertain,
+            )
         )
-        self.btn_proxy_manager.pack(side=tk.RIGHT, padx=(0, 6))
 
-        row2 = tk.Frame(header, bg="#1E293B")
+        row2 = FlowFrame(header, bg="#1E293B", hgap=8, vgap=4)
         row2.pack(fill=tk.X, pady=(6, 0))
 
-        tk.Checkbutton(
-            row2,
-            text="Écoute Ctrl+C",
-            variable=self.var_clipboard,
-            bg="#1E293B",
-            fg="#E2E8F0",
-            selectcolor="#0F172A",
-            activebackground="#1E293B",
-            activeforeground="#F8FAFC",
-            font=("Segoe UI", 9),
-            command=self._on_toggle_clipboard,
-        ).pack(side=tk.LEFT)
-        self.lbl_clipboard_status = tk.Label(
-            row2,
-            text="",
-            bg="#1E293B",
-            fg="#4ADE80",
-            font=("Segoe UI", 8),
+        row2.add(
+            tk.Checkbutton(
+                row2,
+                text="Écoute Ctrl+C",
+                variable=self.var_clipboard,
+                bg="#1E293B",
+                fg="#E2E8F0",
+                selectcolor="#0F172A",
+                activebackground="#1E293B",
+                activeforeground="#F8FAFC",
+                font=("Segoe UI", 9),
+                command=self._on_toggle_clipboard,
+            )
         )
-        self.lbl_clipboard_status.pack(side=tk.LEFT, padx=(4, 14))
+        self.lbl_clipboard_status = row2.add(
+            tk.Label(
+                row2,
+                text="",
+                bg="#1E293B",
+                fg="#4ADE80",
+                font=("Segoe UI", 8),
+            )
+        )
 
-        tk.Label(
-            row2,
-            text="Affichage prix :",
-            bg="#1E293B",
-            fg="#CBD5E1",
-            font=("Segoe UI", 9),
-        ).pack(side=tk.LEFT, padx=(0, 4))
-        self._display_cb = ttk.Combobox(
-            row2,
-            textvariable=self.var_display_currency,
-            values=["Auto", "Chaos", "Divine", "Exalted"],
-            width=8,
-            state="readonly",
+        row2.add(
+            tk.Label(
+                row2,
+                text="Affichage prix :",
+                bg="#1E293B",
+                fg="#CBD5E1",
+                font=("Segoe UI", 9),
+            )
         )
-        self._display_cb.pack(side=tk.LEFT, padx=(0, 12))
+        self._display_cb = row2.add(
+            ttk.Combobox(
+                row2,
+                textvariable=self.var_display_currency,
+                values=["Auto", "Chaos", "Divine", "Exalted"],
+                width=8,
+                state="readonly",
+            )
+        )
         self._display_cb.bind("<<ComboboxSelected>>", self._on_display_currency_change)
 
-        self.lbl_rates_chip = tk.Label(
-            row2,
-            textvariable=self.var_rates_text,
-            bg="#0F172A",
-            fg="#38BDF8",
-            padx=8,
-            pady=2,
-            font=("Segoe UI", 8),
+        self.lbl_rates_chip = row2.add(
+            tk.Label(
+                row2,
+                textvariable=self.var_rates_text,
+                bg="#0F172A",
+                fg="#38BDF8",
+                padx=8,
+                pady=2,
+                font=("Segoe UI", 8),
+            )
         )
-        self.lbl_rates_chip.pack(side=tk.LEFT)
 
-        self.lbl_inventory_summary = tk.Label(
-            row2,
-            text="",
-            bg="#1E293B",
-            fg="#FBBF24",
-            font=("Segoe UI", 8, "bold"),
-            anchor="e",
+        self.lbl_inventory_summary = row2.add(
+            tk.Label(
+                row2,
+                text="",
+                bg="#1E293B",
+                fg="#FBBF24",
+                font=("Segoe UI", 8, "bold"),
+                anchor="w",
+            )
         )
-        self.lbl_inventory_summary.pack(side=tk.RIGHT, padx=(8, 0))
 
         # --- Tier & Table Summary Strip (clickable filters + sell threshold) ---
-        sum_frame = tk.Frame(self.root, bg="#111827", padx=12, pady=6)
+        sum_frame = FlowFrame(self.root, bg="#111827", padx=12, pady=6, hgap=10, vgap=4)
         sum_frame.pack(fill=tk.X, padx=12, pady=(6, 0))
 
         def make_filter_btn(
@@ -4401,7 +5900,7 @@ class WaystoneOracleApp:
                 cursor="hand2",
                 command=command,
             )
-            btn.pack(side=tk.LEFT, padx=(0, 10))
+            sum_frame.add(btn)
             return btn
 
         self.btn_filter_all = make_filter_btn(
@@ -4426,94 +5925,120 @@ class WaystoneOracleApp:
             "Masquer <1c", "#94A3B8", lambda: self._set_filter_mode("hide_gray")
         )
 
-        tk.Label(
-            sum_frame,
-            text="Seuil de vente :",
-            bg="#111827",
-            fg="#CBD5E1",
-            font=("Segoe UI", 9),
-        ).pack(side=tk.LEFT, padx=(4, 3))
-        self._sell_cb = ttk.Combobox(
-            sum_frame,
-            textvariable=self.var_sell_threshold,
-            values=[label for label, _val in SELL_THRESHOLD_OPTIONS],
-            width=6,
-            state="readonly",
+        sum_frame.add(
+            tk.Label(
+                sum_frame,
+                text="Seuil de vente :",
+                bg="#111827",
+                fg="#CBD5E1",
+                font=("Segoe UI", 9),
+            )
         )
-        self._sell_cb.pack(side=tk.LEFT, padx=(0, 10))
+        self._sell_cb = sum_frame.add(
+            ttk.Combobox(
+                sum_frame,
+                textvariable=self.var_sell_threshold,
+                values=[label for label, _val in SELL_THRESHOLD_OPTIONS],
+                width=6,
+                state="readonly",
+            )
+        )
         self._sell_cb.bind("<<ComboboxSelected>>", self._on_sell_threshold_change)
 
-        self.lbl_db_stats = tk.Label(
-            sum_frame,
-            text="Table locale : 0 quotes · 0 listings",
-            bg="#111827",
-            fg="#38BDF8",
-            font=("Segoe UI", 9),
+        self.lbl_db_stats = sum_frame.add(
+            tk.Label(
+                sum_frame,
+                text="Table locale : 0 quotes · 0 listings",
+                bg="#111827",
+                fg="#38BDF8",
+                font=("Segoe UI", 9),
+            )
         )
-        self.lbl_db_stats.pack(side=tk.RIGHT)
 
         # --- Totals / Bulk selection strip ---
-        bulk_frame = tk.Frame(self.root, bg="#0F172A", padx=12, pady=2)
+        bulk_frame = FlowFrame(self.root, bg="#0F172A", padx=12, pady=2, hgap=8, vgap=2)
         bulk_frame.pack(fill=tk.X, padx=12, pady=(4, 0))
-        self.lbl_totals = tk.Label(
-            bulk_frame,
-            text="Total : 0 Waystone(s) · Vente rapide ≈ 0c · Marché ≈ 0c",
-            bg="#0F172A",
-            fg="#E2E8F0",
-            font=("Segoe UI", 9, "bold"),
-            anchor="w",
+        self.lbl_totals = bulk_frame.add(
+            tk.Label(
+                bulk_frame,
+                text="Total : 0 Waystone(s) · Vente rapide ≈ 0c · Marché ≈ 0c",
+                bg="#0F172A",
+                fg="#E2E8F0",
+                font=("Segoe UI", 9, "bold"),
+                anchor="w",
+            )
         )
-        self.lbl_totals.pack(side=tk.LEFT)
-        self.lbl_selection_summary = tk.Label(
-            bulk_frame,
-            text="Sélection : 0 · total ≈ 0c",
-            bg="#0F172A",
-            fg="#FCD34D",
-            font=("Segoe UI", 9, "bold"),
+        self.lbl_selection_summary = bulk_frame.add(
+            tk.Label(
+                bulk_frame,
+                text="Sélection : 0 · total ≈ 0c",
+                bg="#0F172A",
+                fg="#FCD34D",
+                font=("Segoe UI", 9, "bold"),
+            )
         )
-        self.lbl_selection_summary.pack(side=tk.RIGHT, padx=(0, 8))
-        self.btn_clear_selection = tk.Button(
-            bulk_frame,
-            text="Effacer sélection",
-            bg="#334155",
-            fg="#CBD5E1",
-            relief=tk.FLAT,
-            padx=8,
-            pady=1,
-            font=("Segoe UI", 8),
-            cursor="hand2",
-            state=tk.DISABLED,
-            command=self._clear_selection,
+        self.btn_clear_selection = bulk_frame.add(
+            tk.Button(
+                bulk_frame,
+                text="Effacer sélection",
+                bg="#334155",
+                fg="#CBD5E1",
+                relief=tk.FLAT,
+                padx=8,
+                pady=1,
+                font=("Segoe UI", 8),
+                cursor="hand2",
+                state=tk.DISABLED,
+                command=self._clear_selection,
+            )
         )
-        self.btn_clear_selection.pack(side=tk.RIGHT, padx=(0, 6))
-        self.btn_select_all = tk.Button(
-            bulk_frame,
-            text="Tout sélectionner",
-            bg="#334155",
-            fg="#CBD5E1",
-            relief=tk.FLAT,
-            padx=8,
-            pady=1,
-            font=("Segoe UI", 8),
-            cursor="hand2",
-            command=self._select_all_visible,
+        self.btn_select_all = bulk_frame.add(
+            tk.Button(
+                bulk_frame,
+                text="Tout sélectionner",
+                bg="#334155",
+                fg="#CBD5E1",
+                relief=tk.FLAT,
+                padx=8,
+                pady=1,
+                font=("Segoe UI", 8),
+                cursor="hand2",
+                command=self._select_all_visible,
+            )
         )
-        self.btn_select_all.pack(side=tk.RIGHT, padx=(0, 6))
 
         # --- Persistent scan/restored age banner ---
         banner_frame = tk.Frame(self.root, bg="#1E293B", padx=12, pady=4)
         banner_frame.pack(fill=tk.X, padx=12, pady=(4, 0))
+        self._banner_frame = banner_frame
         self.var_scan_banner = tk.StringVar(
             value="Aucune analyse en mémoire — analysez un onglet ou faites Ctrl+C sur une Waystone."
         )
-        tk.Label(
+        self._lbl_scan_banner = tk.Label(
             banner_frame,
             textvariable=self.var_scan_banner,
             bg="#1E293B",
             fg="#FDE68A",
             font=("Segoe UI", 9, "bold"),
             anchor="w",
-        ).pack(fill=tk.X)
+            justify=tk.LEFT,
+            wraplength=760,
+        )
+        self._lbl_scan_banner.pack(fill=tk.X)
+
+        def _on_banner_configure(event: Any) -> None:
+            try:
+                self._lbl_scan_banner.configure(
+                    wraplength=max(200, int(event.width) - 24)
+                )
+            except Exception:
+                pass
+
+        banner_frame.bind("<Configure>", _on_banner_configure)
+
+        # --- Bottom Status Bar frame (packed before expanding area so always visible) ---
+        status_bar = tk.Frame(self.root, bg="#1E293B")
+        status_bar.pack(fill=tk.X, side=tk.BOTTOM)
 
         # --- Split Main Area (Left: Waystones list, Right: Detail + comparables) ---
         paned = tk.PanedWindow(
@@ -4522,7 +6047,9 @@ class WaystoneOracleApp:
         paned.pack(fill=tk.BOTH, expand=True, padx=12, pady=10)
 
         left_frame = tk.Frame(paned, bg="#111827")
-        paned.add(left_frame, minsize=540)
+        paned.add(left_frame, minsize=320)
+        left_frame.rowconfigure(0, weight=1)
+        left_frame.columnconfigure(0, weight=1)
 
         cols = ("tier_badge", "pos", "ws_tier", "price", "quick", "stats")
         self._heading_labels: dict[str, str] = {
@@ -4536,16 +6063,18 @@ class WaystoneOracleApp:
         self.tree = ttk.Treeview(
             left_frame, columns=cols, show="headings", selectmode="extended"
         )
-        for cid, heading, width, anchor in (
-            ("tier_badge", "Palier", 158, tk.CENTER),
-            ("pos", "Case", 52, tk.CENTER),
-            ("ws_tier", "Waystone", 68, tk.CENTER),
-            ("price", "Prix", 70, tk.CENTER),
-            ("quick", "Vente rapide", 82, tk.CENTER),
-            ("stats", "Stats d'en-tête", 220, tk.W),
+        for cid, heading, width, anchor, minwidth in (
+            ("tier_badge", "Palier", 158, tk.CENTER, 110),
+            ("pos", "Case", 52, tk.CENTER, 44),
+            ("ws_tier", "Waystone", 68, tk.CENTER, 56),
+            ("price", "Prix", 70, tk.CENTER, 52),
+            ("quick", "Vente rapide", 82, tk.CENTER, 62),
+            ("stats", "Stats d'en-tête", 220, tk.W, 140),
         ):
             self.tree.heading(cid, text=heading, command=lambda c=cid: self._on_sort_column(c))
-            self.tree.column(cid, width=width, anchor=anchor)
+            self.tree.column(
+                cid, width=width, minwidth=minwidth, anchor=anchor, stretch=True
+            )
 
         self.tree.tag_configure("GOLD", foreground="#FBBF24")
         self.tree.tag_configure("GREEN", foreground="#4ADE80")
@@ -4555,14 +6084,31 @@ class WaystoneOracleApp:
         self.tree.tag_configure("UNVERIFIED", background="#3A2E12")
 
         ysb = ttk.Scrollbar(left_frame, orient=tk.VERTICAL, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=ysb.set)
-        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        ysb.pack(side=tk.RIGHT, fill=tk.Y)
+        xsb = ttk.Scrollbar(left_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ysb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
         self.tree.bind("<<TreeviewSelect>>", self._on_select_row)
 
-        # --- Right: Side Comparables Panel ---
-        right_frame = tk.Frame(paned, bg="#111827", padx=10, pady=10)
-        paned.add(right_frame, minsize=400)
+        # --- Right: Side Comparables Panel (vertically scrollable) ---
+        right_holder = tk.Frame(paned, bg="#111827")
+        paned.add(right_holder, minsize=280)
+        right_holder.rowconfigure(0, weight=1)
+        right_holder.columnconfigure(0, weight=1)
+        right_canvas = tk.Canvas(
+            right_holder, bg="#111827", highlightthickness=0, bd=0
+        )
+        right_scroll = ttk.Scrollbar(
+            right_holder, orient=tk.VERTICAL, command=right_canvas.yview
+        )
+        right_canvas.configure(yscrollcommand=right_scroll.set)
+        right_scroll.grid(row=0, column=1, sticky="ns")
+        right_canvas.grid(row=0, column=0, sticky="nsew")
+        right_frame = tk.Frame(right_canvas, bg="#111827", padx=10, pady=10)
+        right_window = right_canvas.create_window(
+            (0, 0), window=right_frame, anchor="nw"
+        )
 
         self.lbl_detail_title = tk.Label(
             right_frame,
@@ -4571,6 +6117,8 @@ class WaystoneOracleApp:
             fg="#F8FAFC",
             font=("Segoe UI", 10, "bold"),
             anchor="w",
+            justify=tk.LEFT,
+            wraplength=420,
         )
         self.lbl_detail_title.pack(fill=tk.X)
 
@@ -4582,42 +6130,44 @@ class WaystoneOracleApp:
             font=("Segoe UI", 9),
             anchor="w",
             justify=tk.LEFT,
-            wraplength=440,
+            wraplength=420,
         )
         self.lbl_detail_meta.pack(fill=tk.X, pady=(4, 6))
 
-        detail_btns = tk.Frame(right_frame, bg="#111827")
+        detail_btns = FlowFrame(right_frame, bg="#111827", hgap=8, vgap=4)
         detail_btns.pack(fill=tk.X, pady=(0, 8))
 
-        self.btn_verify_live = tk.Button(
-            detail_btns,
-            text="Vérifier ce waystone en live",
-            bg="#22C55E",
-            fg="#052E16",
-            relief=tk.FLAT,
-            padx=10,
-            pady=4,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-            state=tk.DISABLED,
-            command=self._verify_selected_live,
+        self.btn_verify_live = detail_btns.add(
+            tk.Button(
+                detail_btns,
+                text="Vérifier ce waystone en live",
+                bg="#22C55E",
+                fg="#052E16",
+                relief=tk.FLAT,
+                padx=10,
+                pady=4,
+                font=("Segoe UI", 9, "bold"),
+                cursor="hand2",
+                state=tk.DISABLED,
+                command=self._verify_selected_live,
+            )
         )
-        self.btn_verify_live.pack(side=tk.LEFT, padx=(0, 8))
 
-        self.btn_open_trade = tk.Button(
-            detail_btns,
-            text="Ouvrir sur trade2 ↗",
-            bg="#0284C7",
-            fg="#FFFFFF",
-            relief=tk.FLAT,
-            padx=10,
-            pady=4,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-            state=tk.DISABLED,
-            command=self._open_selected_trade_url,
+        self.btn_open_trade = detail_btns.add(
+            tk.Button(
+                detail_btns,
+                text="Ouvrir sur trade2 ↗",
+                bg="#0284C7",
+                fg="#FFFFFF",
+                relief=tk.FLAT,
+                padx=10,
+                pady=4,
+                font=("Segoe UI", 9, "bold"),
+                cursor="hand2",
+                state=tk.DISABLED,
+                command=self._open_selected_trade_url,
+            )
         )
-        self.btn_open_trade.pack(side=tk.LEFT)
 
         tk.Label(
             right_frame,
@@ -4626,28 +6176,38 @@ class WaystoneOracleApp:
             fg="#CBD5E1",
             font=("Segoe UI", 9, "bold"),
             anchor="w",
+            justify=tk.LEFT,
+            wraplength=420,
         ).pack(fill=tk.X, pady=(0, 4))
 
         comp_wrap = tk.Frame(right_frame, bg="#111827")
         comp_wrap.pack(fill=tk.BOTH, expand=True)
+        comp_wrap.rowconfigure(0, weight=1)
+        comp_wrap.columnconfigure(0, weight=1)
         c_cols = ("price", "age", "eff", "iir", "mrar", "pack", "drop", "rev")
         self.comp_tree = ttk.Treeview(comp_wrap, columns=c_cols, show="headings", height=9)
-        for cid, heading, width in (
-            ("price", "Prix", 64),
-            ("age", "Âge", 46),
-            ("eff", "Eff%", 48),
-            ("iir", "IIR%", 48),
-            ("mrar", "MRar%", 54),
-            ("pack", "Pack%", 52),
-            ("drop", "Drop%", 54),
-            ("rev", "Rev", 36),
+        for cid, heading, width, minwidth in (
+            ("price", "Prix", 64, 48),
+            ("age", "Âge", 46, 34),
+            ("eff", "Eff%", 48, 36),
+            ("iir", "IIR%", 48, 36),
+            ("mrar", "MRar%", 54, 40),
+            ("pack", "Pack%", 52, 40),
+            ("drop", "Drop%", 54, 40),
+            ("rev", "Rev", 36, 30),
         ):
             self.comp_tree.heading(cid, text=heading)
-            self.comp_tree.column(cid, width=width, anchor=tk.CENTER)
+            self.comp_tree.column(
+                cid, width=width, minwidth=minwidth, anchor=tk.CENTER, stretch=True
+            )
         comp_ysb = ttk.Scrollbar(comp_wrap, orient=tk.VERTICAL, command=self.comp_tree.yview)
-        self.comp_tree.configure(yscrollcommand=comp_ysb.set)
-        self.comp_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        comp_ysb.pack(side=tk.RIGHT, fill=tk.Y)
+        comp_xsb = ttk.Scrollbar(comp_wrap, orient=tk.HORIZONTAL, command=self.comp_tree.xview)
+        self.comp_tree.configure(
+            yscrollcommand=comp_ysb.set, xscrollcommand=comp_xsb.set
+        )
+        self.comp_tree.grid(row=0, column=0, sticky="nsew")
+        comp_ysb.grid(row=0, column=1, sticky="ns")
+        comp_xsb.grid(row=1, column=0, sticky="ew")
         self.lbl_comp_empty = tk.Label(
             comp_wrap,
             text="Aucun comparable en base locale.",
@@ -4670,6 +6230,8 @@ class WaystoneOracleApp:
         ).pack(fill=tk.X)
         hist_holder = tk.Frame(hist_frame, bg="#111827")
         hist_holder.pack(fill=tk.X)
+        hist_holder.rowconfigure(0, weight=1)
+        hist_holder.columnconfigure(0, weight=1)
         self.history_tree = ttk.Treeview(
             hist_holder,
             columns=("time", "tier", "ws_tier", "price"),
@@ -4677,36 +6239,104 @@ class WaystoneOracleApp:
             height=4,
             selectmode="browse",
         )
-        for cid, heading, width, anchor in (
-            ("time", "Heure", 58, tk.CENTER),
-            ("tier", "Palier", 96, tk.CENTER),
-            ("ws_tier", "WS", 38, tk.CENTER),
-            ("price", "Prix", 90, tk.E),
+        for cid, heading, width, anchor, minwidth in (
+            ("time", "Heure", 58, tk.CENTER, 46),
+            ("tier", "Palier", 96, tk.CENTER, 72),
+            ("ws_tier", "WS", 38, tk.CENTER, 32),
+            ("price", "Prix", 90, tk.E, 64),
         ):
             self.history_tree.heading(cid, text=heading)
-            self.history_tree.column(cid, width=width, anchor=anchor)
+            self.history_tree.column(
+                cid, width=width, minwidth=minwidth, anchor=anchor, stretch=True
+            )
         hist_ysb = ttk.Scrollbar(
             hist_holder, orient=tk.VERTICAL, command=self.history_tree.yview
         )
-        self.history_tree.configure(yscrollcommand=hist_ysb.set)
-        self.history_tree.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        hist_ysb.pack(side=tk.RIGHT, fill=tk.Y)
+        hist_xsb = ttk.Scrollbar(
+            hist_holder, orient=tk.HORIZONTAL, command=self.history_tree.xview
+        )
+        self.history_tree.configure(
+            yscrollcommand=hist_ysb.set, xscrollcommand=hist_xsb.set
+        )
+        self.history_tree.grid(row=0, column=0, sticky="nsew")
+        hist_ysb.grid(row=0, column=1, sticky="ns")
+        hist_xsb.grid(row=1, column=0, sticky="ew")
         self.history_tree.bind("<<TreeviewSelect>>", self._on_history_select)
 
+        def _sync_right_scrollregion(_event: Any = None) -> None:
+            try:
+                right_canvas.configure(scrollregion=right_canvas.bbox("all"))
+            except Exception:
+                pass
+
+        def _sync_right_canvas_width(event: Any) -> None:
+            try:
+                width = max(1, int(event.width))
+            except Exception:
+                return
+            try:
+                right_canvas.itemconfigure(right_window, width=width)
+                wrap = max(180, width - 28)
+                self.lbl_detail_title.configure(wraplength=wrap)
+                self.lbl_detail_meta.configure(wraplength=wrap)
+            except Exception:
+                pass
+
+        right_frame.bind("<Configure>", _sync_right_scrollregion)
+        right_canvas.bind("<Configure>", _sync_right_canvas_width)
+
+        def _on_right_mousewheel(event: Any) -> Any:
+            try:
+                num = getattr(event, "num", None)
+                if num == 4:
+                    units = -1
+                elif num == 5:
+                    units = 1
+                else:
+                    delta = getattr(event, "delta", 0) or 0
+                    if not delta:
+                        return None
+                    units = -1 if delta > 0 else 1
+                right_canvas.yview_scroll(units, "units")
+                return "break"
+            except Exception:
+                return None
+
+        def _bind_right_mousewheel(widget: tk.Misc) -> None:
+            if isinstance(widget, ttk.Treeview):
+                return
+            for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                try:
+                    widget.bind(seq, _on_right_mousewheel, add="+")
+                except Exception:
+                    pass
+            try:
+                children = widget.winfo_children()
+            except Exception:
+                children = []
+            for child in children:
+                _bind_right_mousewheel(child)
+
+        _bind_right_mousewheel(right_holder)
+        _bind_right_mousewheel(right_frame)
+
         # --- Bottom Status Bar with clickable API health indicator ---
-        status_bar = tk.Frame(self.root, bg="#1E293B")
-        status_bar.pack(fill=tk.X)
+        status_bar.columnconfigure(0, weight=1)
+        status_bar.rowconfigure(0, weight=1)
         self.var_status = tk.StringVar(value="Prêt.")
-        tk.Label(
+        self._lbl_status = tk.Label(
             status_bar,
             textvariable=self.var_status,
             bg="#1E293B",
             fg="#CBD5E1",
             font=("Segoe UI", 9),
             anchor="w",
+            justify=tk.LEFT,
             padx=12,
             pady=5,
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            wraplength=600,
+        )
+        self._lbl_status.grid(row=0, column=0, sticky="ew")
         self.lbl_health = tk.Label(
             status_bar,
             text="● API prête ▸",
@@ -4717,8 +6347,19 @@ class WaystoneOracleApp:
             padx=12,
             pady=5,
         )
-        self.lbl_health.pack(side=tk.RIGHT)
+        self.lbl_health.grid(row=0, column=1, sticky="ne")
         self.lbl_health.bind("<Button-1>", lambda _e: self._open_diagnostics())
+
+        def _on_status_bar_configure(event: Any) -> None:
+            try:
+                health_w = int(self.lbl_health.winfo_reqwidth())
+                self._lbl_status.configure(
+                    wraplength=max(200, int(event.width) - health_w - 24)
+                )
+            except Exception:
+                pass
+
+        status_bar.bind("<Configure>", _on_status_bar_configure)
         self._update_clipboard_status_label()
 
     # ------------------------------------------------------------------
@@ -6025,14 +7666,22 @@ class WaystoneOracleApp:
         self._settings_window = win
         win.title("Paramètres — WaystoneOracle")
         win.configure(bg="#111827")
-        win.geometry("640x760")
-        win.minsize(560, 620)
+        _sw, _sh = _query_screen_size(self.root)
+        width, height = compute_fitted_window_size(
+            _sw, _sh, 700, 800, min_w=560, min_h=440, margin_w=80, margin_h=120
+        )
+        win.geometry(f"{width}x{height}")
+        win.minsize(min(560, width), min(420, height))
         win.transient(self.root)
         try:
             win.grab_set()
         except tk.TclError:
             pass
         win.protocol("WM_DELETE_WINDOW", self._close_settings)
+
+        # Footer is packed before the scrollable body so it always stays visible.
+        footer = FlowFrame(win, bg="#111827", padx=14, pady=8, hgap=8, vgap=4)
+        footer.pack(fill=tk.X, side=tk.BOTTOM)
 
         # Scrollable body so all sections fit on any screen height.
         scroll_holder = tk.Frame(win, bg="#111827")
@@ -6457,7 +8106,7 @@ class WaystoneOracleApp:
             pady=3,
             font=("Segoe UI", 9),
             cursor="hand2",
-            command=self._settings_open_guide,
+            command=self._settings_open_setup,
         ).pack(side=tk.LEFT)
 
         sec_discord = section("Veille Discord — deals T15")
@@ -6748,35 +8397,39 @@ class WaystoneOracleApp:
         except Exception:
             pass
 
-        footer = tk.Frame(win, bg="#111827", padx=14, pady=8)
-        footer.pack(fill=tk.X, side=tk.BOTTOM)
-        tk.Label(
-            footer,
-            text="Enregistrement automatique à la modification / sortie de champ.",
-            bg="#111827",
-            fg="#64748B",
-            font=("Segoe UI", 8),
-        ).pack(side=tk.LEFT)
-        self._settings_feedback_label = tk.Label(
-            footer,
-            textvariable=self.var_settings_feedback,
-            bg="#111827",
-            fg="#4ADE80",
-            font=("Segoe UI", 8),
+        footer.add(
+            tk.Label(
+                footer,
+                text="Enregistrement automatique à la modification / sortie de champ.",
+                bg="#111827",
+                fg="#64748B",
+                font=("Segoe UI", 8),
+            )
         )
-        self._settings_feedback_label.pack(side=tk.LEFT, padx=(10, 0))
-        tk.Button(
-            footer,
-            text="Fermer",
-            bg="#F59E0B",
-            fg="#111827",
-            relief=tk.FLAT,
-            padx=12,
-            pady=3,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-            command=self._close_settings,
-        ).pack(side=tk.RIGHT)
+        self._settings_feedback_label = footer.add(
+            tk.Label(
+                footer,
+                textvariable=self.var_settings_feedback,
+                bg="#111827",
+                fg="#4ADE80",
+                font=("Segoe UI", 8),
+            )
+        )
+        footer.add(
+            tk.Button(
+                footer,
+                text="Fermer",
+                bg="#F59E0B",
+                fg="#111827",
+                relief=tk.FLAT,
+                padx=12,
+                pady=3,
+                font=("Segoe UI", 9, "bold"),
+                cursor="hand2",
+                command=self._close_settings,
+            )
+        )
+        center_toplevel_over_root(win, self.root, width, height)
         self._update_action_buttons()
         self._schedule_discord_status_tick()
 
@@ -6868,10 +8521,13 @@ class WaystoneOracleApp:
         self._close_settings()
         self._open_calibration()
 
-    def _settings_open_guide(self) -> None:
+    def _settings_open_setup(self) -> None:
         self._settings_autosave()
         self._close_settings()
-        self.root.after(50, self._open_guide_onboarding)
+        self.root.after(50, self._open_setup_onboarding)
+
+    def _settings_open_guide(self) -> None:
+        self._settings_open_setup()
 
     def _settings_reset_toast_position(self) -> None:
         toast = getattr(self, "toast", None)
@@ -6912,43 +8568,113 @@ class WaystoneOracleApp:
         self._diagnostics_window = win
         win.title("Diagnostics — routes, calibration & rate-limit")
         win.configure(bg="#111827")
-        win.geometry("760x500")
-        win.minsize(620, 360)
+        _sw, _sh = _query_screen_size(self.root)
+        width, height = compute_fitted_window_size(
+            _sw, _sh, 760, 500, min_w=560, min_h=320, margin_w=60, margin_h=100
+        )
+        win.geometry(f"{width}x{height}")
+        win.minsize(min(520, width), min(300, height))
         win.transient(self.root)
         win.protocol("WM_DELETE_WINDOW", self._close_diagnostics)
+
+        diag_row = FlowFrame(win, bg="#111827", padx=12, pady=8, hgap=8, vgap=4)
+        diag_row.pack(fill=tk.X, side=tk.BOTTOM)
+
+        content_holder = tk.Frame(win, bg="#111827")
+        content_holder.pack(fill=tk.BOTH, expand=True)
+        content_holder.rowconfigure(0, weight=1)
+        content_holder.columnconfigure(0, weight=1)
+        diag_canvas = tk.Canvas(
+            content_holder, bg="#111827", highlightthickness=0, bd=0
+        )
+        diag_scroll = ttk.Scrollbar(
+            content_holder, orient=tk.VERTICAL, command=diag_canvas.yview
+        )
+        diag_canvas.configure(yscrollcommand=diag_scroll.set)
+        diag_scroll.grid(row=0, column=1, sticky="ns")
+        diag_canvas.grid(row=0, column=0, sticky="nsew")
+        content = tk.Frame(diag_canvas, bg="#111827")
+        content_window = diag_canvas.create_window(
+            (0, 0), window=content, anchor="nw"
+        )
+
+        diag_cal_label: list[tk.Label] = []
+
+        def _sync_diag_scrollregion(_event: Any = None) -> None:
+            try:
+                diag_canvas.configure(scrollregion=diag_canvas.bbox("all"))
+            except Exception:
+                pass
+
+        def _sync_diag_width(event: Any) -> None:
+            try:
+                width_px = max(1, int(event.width))
+                diag_canvas.itemconfigure(content_window, width=width_px)
+                wrap = max(200, width_px - 28)
+                for label in diag_cal_label:
+                    label.configure(wraplength=wrap)
+            except Exception:
+                pass
+
+        content.bind("<Configure>", _sync_diag_scrollregion)
+        diag_canvas.bind("<Configure>", _sync_diag_width)
+
+        def _diag_mousewheel(event: Any) -> Any:
+            try:
+                num = getattr(event, "num", None)
+                if num == 4:
+                    units = -1
+                elif num == 5:
+                    units = 1
+                else:
+                    delta = getattr(event, "delta", 0) or 0
+                    if not delta:
+                        return None
+                    units = -1 if delta > 0 else 1
+                diag_canvas.yview_scroll(units, "units")
+                return "break"
+            except Exception:
+                return None
+
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            diag_canvas.bind(seq, _diag_mousewheel)
+            content.bind(seq, _diag_mousewheel)
+
         tk.Label(
-            win,
+            content,
             text="Santé API par IP / route (rafraîchie chaque seconde)",
             bg="#111827",
             fg="#F8FAFC",
             font=("Segoe UI", 10, "bold"),
         ).pack(anchor="w", padx=12, pady=(10, 4))
-        holder = tk.Frame(win, bg="#111827", padx=12, pady=6)
+        holder = tk.Frame(content, bg="#111827", padx=12, pady=6)
         holder.pack(fill=tk.BOTH, expand=True)
         self.routes_status_frame = tk.Frame(holder, bg="#111827")
         self.routes_status_frame.pack(fill=tk.X)
         self._route_status_widgets = {}
         self._init_routes_status_ui()
         tk.Label(
-            win,
+            content,
             text="Calibration local ↔ live",
             bg="#111827",
             fg="#F8FAFC",
             font=("Segoe UI", 10, "bold"),
         ).pack(anchor="w", padx=12, pady=(6, 2))
         self.var_diag_calibration = tk.StringVar(value="")
-        tk.Label(
-            win,
+        cal_label = tk.Label(
+            content,
             textvariable=self.var_diag_calibration,
             bg="#111827",
             fg="#CBD5E1",
             font=("Segoe UI", 8),
             justify=tk.LEFT,
             anchor="w",
-            wraplength=720,
-        ).pack(fill=tk.X, padx=12)
+            wraplength=max(200, width - 48),
+        )
+        cal_label.pack(fill=tk.X, padx=12)
+        diag_cal_label.append(cal_label)
         tk.Label(
-            win,
+            content,
             text="Auto-contrôle local",
             bg="#111827",
             fg="#F8FAFC",
@@ -6956,68 +8682,79 @@ class WaystoneOracleApp:
         ).pack(anchor="w", padx=12, pady=(8, 2))
         self.var_diag_selftest = tk.StringVar(value="")
         tk.Label(
-            win,
+            content,
             textvariable=self.var_diag_selftest,
             bg="#111827",
             fg="#94A3B8",
             font=("Segoe UI", 8),
             justify=tk.LEFT,
             anchor="w",
-        ).pack(fill=tk.X, padx=12)
-        diag_row = tk.Frame(win, bg="#111827", padx=12, pady=8)
-        diag_row.pack(fill=tk.X)
-        tk.Button(
-            diag_row,
-            text="Rafraîchir",
-            bg="#334155",
-            fg="#F8FAFC",
-            relief=tk.FLAT,
-            padx=10,
-            pady=3,
-            font=("Segoe UI", 9),
-            cursor="hand2",
-            command=self._refresh_diagnostics_all,
-        ).pack(side=tk.LEFT)
-        tk.Button(
-            diag_row,
-            text="Ajouter / gérer les IP externes…",
-            bg="#0F766E",
-            fg="#F0FDFA",
-            relief=tk.FLAT,
-            padx=10,
-            pady=3,
-            font=("Segoe UI", 9),
-            cursor="hand2",
-            command=self._open_proxy_manager,
-        ).pack(side=tk.LEFT, padx=(6, 0))
+            wraplength=max(200, width - 48),
+        ).pack(fill=tk.X, padx=12, pady=(0, 8))
+
+        diag_row.add(
+            tk.Button(
+                diag_row,
+                text="Rafraîchir",
+                bg="#334155",
+                fg="#F8FAFC",
+                relief=tk.FLAT,
+                padx=10,
+                pady=3,
+                font=("Segoe UI", 9),
+                cursor="hand2",
+                command=self._refresh_diagnostics_all,
+            )
+        )
+        diag_row.add(
+            tk.Button(
+                diag_row,
+                text="Ajouter / gérer les IP externes…",
+                bg="#0F766E",
+                fg="#F0FDFA",
+                relief=tk.FLAT,
+                padx=10,
+                pady=3,
+                font=("Segoe UI", 9),
+                cursor="hand2",
+                command=self._open_proxy_manager,
+            )
+        )
         self.var_diag_summary = tk.StringVar(value="")
-        tk.Label(
-            diag_row,
-            textvariable=self.var_diag_summary,
-            bg="#111827",
-            fg="#CBD5E1",
-            font=("Segoe UI", 8),
-        ).pack(side=tk.LEFT, padx=(10, 0))
+        diag_row.add(
+            tk.Label(
+                diag_row,
+                textvariable=self.var_diag_summary,
+                bg="#111827",
+                fg="#CBD5E1",
+                font=("Segoe UI", 8),
+            )
+        )
         self.var_diag_proxy_summary = tk.StringVar(value=self._proxy_summary_text())
-        tk.Label(
-            diag_row,
-            textvariable=self.var_diag_proxy_summary,
-            bg="#111827",
-            fg="#38BDF8",
-            font=("Segoe UI", 8),
-        ).pack(side=tk.LEFT, padx=(10, 0))
-        tk.Button(
-            diag_row,
-            text="Fermer",
-            bg="#F59E0B",
-            fg="#111827",
-            relief=tk.FLAT,
-            padx=12,
-            pady=3,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-            command=self._close_diagnostics,
-        ).pack(side=tk.RIGHT)
+        diag_row.add(
+            tk.Label(
+                diag_row,
+                textvariable=self.var_diag_proxy_summary,
+                bg="#111827",
+                fg="#38BDF8",
+                font=("Segoe UI", 8),
+            )
+        )
+        diag_row.add(
+            tk.Button(
+                diag_row,
+                text="Fermer",
+                bg="#F59E0B",
+                fg="#111827",
+                relief=tk.FLAT,
+                padx=12,
+                pady=3,
+                font=("Segoe UI", 9, "bold"),
+                cursor="hand2",
+                command=self._close_diagnostics,
+            )
+        )
+        center_toplevel_over_root(win, self.root, width, height)
         self._refresh_diagnostics_all()
 
     def _refresh_diagnostics_all(self) -> None:
@@ -8767,47 +10504,63 @@ class WaystoneOracleApp:
         try:
             win = tk.Toplevel(root)
             win.title("Inventaire survolé — Waystones")
-            win.geometry("1040x460")
-            win.minsize(760, 320)
+            _sw, _sh = _query_screen_size(root)
+            inv_w, inv_h = compute_fitted_window_size(
+                _sw, _sh, 1040, 460, min_w=640, min_h=300, margin_w=60, margin_h=100
+            )
+            win.geometry(f"{inv_w}x{inv_h}")
+            win.minsize(min(640, inv_w), min(300, inv_h))
             win.configure(bg="#0F172A")
             win.protocol("WM_DELETE_WINDOW", self._close_inventory_list)
-            header = tk.Frame(win, bg="#1E293B", padx=10, pady=6)
+            header = FlowFrame(win, bg="#1E293B", padx=10, pady=6, hgap=8, vgap=4)
             header.pack(fill=tk.X)
             summary_var = tk.StringVar(value="Liste inventaire : 0 Waystone")
-            tk.Label(
-                header,
-                textvariable=summary_var,
-                bg="#1E293B",
-                fg="#FBBF24",
-                font=("Segoe UI", 9, "bold"),
-                anchor="w",
-            ).pack(side=tk.LEFT, fill=tk.X, expand=True)
-            tk.Label(
-                header,
-                text="Filtre :",
-                bg="#1E293B",
-                fg="#CBD5E1",
-                font=("Segoe UI", 8),
-            ).pack(side=tk.LEFT, padx=(8, 3))
-            filter_var = tk.StringVar(value="Tous")
-            filter_cb = ttk.Combobox(
-                header,
-                textvariable=filter_var,
-                values=["Tous", "À vérifier", "Fiable"],
-                width=10,
-                state="readonly",
+            header.add(
+                tk.Label(
+                    header,
+                    textvariable=summary_var,
+                    bg="#1E293B",
+                    fg="#FBBF24",
+                    font=("Segoe UI", 9, "bold"),
+                    anchor="w",
+                )
             )
-            filter_cb.pack(side=tk.LEFT, padx=(0, 10))
+            header.add(
+                tk.Label(
+                    header,
+                    text="Filtre :",
+                    bg="#1E293B",
+                    fg="#CBD5E1",
+                    font=("Segoe UI", 8),
+                )
+            )
+            filter_var = tk.StringVar(value="Tous")
+            filter_cb = header.add(
+                ttk.Combobox(
+                    header,
+                    textvariable=filter_var,
+                    values=["Tous", "À vérifier", "Fiable"],
+                    width=10,
+                    state="readonly",
+                )
+            )
             filter_cb.bind("<<ComboboxSelected>>", self._on_inventory_list_filter_change)
-            tk.Label(
-                header,
-                text="Clique une ligne pour voir le détail et les comparables.",
-                bg="#1E293B",
-                fg="#94A3B8",
-                font=("Segoe UI", 8),
-            ).pack(side=tk.RIGHT)
+            header.add(
+                tk.Label(
+                    header,
+                    text="Clique une ligne pour voir le détail et les comparables.",
+                    bg="#1E293B",
+                    fg="#94A3B8",
+                    font=("Segoe UI", 8),
+                    justify=tk.LEFT,
+                    anchor="w",
+                    wraplength=max(200, inv_w - 40),
+                )
+            )
             holder = tk.Frame(win, bg="#111827", padx=8, pady=8)
             holder.pack(fill=tk.BOTH, expand=True)
+            holder.rowconfigure(0, weight=1)
+            holder.columnconfigure(0, weight=1)
             columns = (
                 "case",
                 "waystone",
@@ -8821,28 +10574,33 @@ class WaystoneOracleApp:
             tree = ttk.Treeview(
                 holder, columns=columns, show="headings", selectmode="browse"
             )
-            for cid, heading, width, anchor in (
-                ("case", "Case", 58, tk.CENTER),
-                ("waystone", "Waystone", 104, tk.CENTER),
-                ("tier", "Palier", 88, tk.CENTER),
-                ("price", "Prix", 72, tk.CENTER),
-                ("confidence", "Confiance", 88, tk.CENTER),
-                ("range", "Fourchette", 104, tk.CENTER),
-                ("sellers", "Vendeurs", 62, tk.CENTER),
-                ("stats", "Stats", 260, tk.W),
+            for cid, heading, width, anchor, minwidth in (
+                ("case", "Case", 58, tk.CENTER, 46),
+                ("waystone", "Waystone", 104, tk.CENTER, 76),
+                ("tier", "Palier", 88, tk.CENTER, 64),
+                ("price", "Prix", 72, tk.CENTER, 52),
+                ("confidence", "Confiance", 88, tk.CENTER, 68),
+                ("range", "Fourchette", 104, tk.CENTER, 76),
+                ("sellers", "Vendeurs", 62, tk.CENTER, 48),
+                ("stats", "Stats", 260, tk.W, 150),
             ):
                 tree.heading(cid, text=heading)
-                tree.column(cid, width=width, anchor=anchor)
+                tree.column(
+                    cid, width=width, minwidth=minwidth, anchor=anchor, stretch=True
+                )
             tree.tag_configure("low", foreground="#FBBF24")
             tree.tag_configure("GOLD", foreground="#FBBF24")
             tree.tag_configure("GREEN", foreground="#4ADE80")
             tree.tag_configure("BLUE", foreground="#60A5FA")
             tree.tag_configure("GRAY", foreground="#9CA3AF")
             ysb = ttk.Scrollbar(holder, orient=tk.VERTICAL, command=tree.yview)
-            tree.configure(yscrollcommand=ysb.set)
-            tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-            ysb.pack(side=tk.RIGHT, fill=tk.Y)
+            xsb = ttk.Scrollbar(holder, orient=tk.HORIZONTAL, command=tree.xview)
+            tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+            tree.grid(row=0, column=0, sticky="nsew")
+            ysb.grid(row=0, column=1, sticky="ns")
+            xsb.grid(row=1, column=0, sticky="ew")
             tree.bind("<<TreeviewSelect>>", self._on_inventory_list_select)
+            center_toplevel_over_root(win, root, inv_w, inv_h)
             self._inventory_list_window = win
             self._inventory_list_tree = tree
             self._inventory_list_summary_var = summary_var
@@ -9112,6 +10870,18 @@ class WaystoneOracleApp:
 
         self._cal_window = CalibrationWindow(self.root, self.config.get("stash", {}), on_save=on_saved)
 
+    def _game_is_foreground(self) -> bool:
+        """Best-effort foreground check; any failure keeps the warmer active."""
+        try:
+            from waystone_oracle import inventory_scan
+
+            check = getattr(inventory_scan, "is_game_foreground", None)
+            if not callable(check):
+                return False
+            return bool(check())
+        except Exception:
+            return False
+
     def _tick_anchor_warmer(self) -> None:
         if self._closing:
             return
@@ -9126,7 +10896,14 @@ class WaystoneOracleApp:
         except Exception:
             interval_ms = 120000
         try:
-            if self.var_warmer.get() and not self._busy and not self._warmer_busy:
+            should_warm = (
+                self.var_warmer.get() and not self._busy and not self._warmer_busy
+            )
+            if should_warm and self._game_is_foreground():
+                # Never spend background network/TLS while the game is focused:
+                # skip this tick silently and retry on the next scheduled one.
+                should_warm = False
+            if should_warm:
                 self._warmer_busy = True
 
                 def worker() -> None:
@@ -9208,6 +10985,7 @@ class WaystoneOracleApp:
         self._busy = True
         self._busy_action = "scan"
         self._scanner_cancel = False
+        self._clear_scan_completion_state(update_banner=False)
         self._set_active_tab(tab)
         self._auto_show_overlay_on_scan_done = True
         self._last_scan_tab = tab
@@ -9231,7 +11009,9 @@ class WaystoneOracleApp:
                         if detected_tabs
                         else " (aucun onglet public avec Waystones corrompues détecté)."
                     )
-                    self.ui_queue.put(("status", f"0 Waystone dans « {tab} ».{extra}"))
+                    self.ui_queue.put(
+                        ("status", f"✅ Analyse terminée : 0 Waystone dans « {tab} ».{extra}")
+                    )
                     return
 
                 estimates = self.pricer.price_batch(
@@ -9249,7 +11029,7 @@ class WaystoneOracleApp:
                 self.ui_queue.put(
                     (
                         "status",
-                        f"Analyse terminée : {len(estimates)} Waystones classées ({unv} peu fiables).",
+                        f"✅ Analyse terminée : {len(estimates)} Waystones classées ({unv} peu fiables).",
                     )
                 )
             except Trade2ApiError as exc:
@@ -9290,6 +11070,7 @@ class WaystoneOracleApp:
         self._scanner_cancel = False
         self._scan_all_current_tab = ""
         self._scan_all_failures = []
+        self._clear_scan_completion_state(update_banner=False)
         self._update_action_buttons()
         self._update_scan_banner()
         self.var_status.set(f"Analyse de {len(tabs)} onglet(s) en séquence...")
@@ -9533,16 +11314,22 @@ class WaystoneOracleApp:
             return
         try:
             if self.var_clipboard.get():
-                try:
-                    text = self.root.clipboard_get()
-                except tk.TclError:
-                    text = ""
+                last_text = getattr(self, "_last_clipboard_text", "")
+                last_seq = int(getattr(self, "_last_clipboard_seq", 0) or 0)
                 try:
                     seq = int(get_clipboard_sequence_number() or 0)
                 except Exception:
                     seq = 0
-                last_text = getattr(self, "_last_clipboard_text", "")
-                last_seq = int(getattr(self, "_last_clipboard_seq", 0) or 0)
+                # On Windows the clipboard sequence number changes on every
+                # write: while it is unchanged and we already know the last
+                # text, skip the expensive Tk clipboard_get() round-trip.
+                if seq and seq == last_seq and last_text:
+                    text = last_text
+                else:
+                    try:
+                        text = self.root.clipboard_get()
+                    except tk.TclError:
+                        text = ""
                 # A poll only counts as a fresh copy when the clipboard text
                 # changed or the Win32 clipboard sequence number advanced.
                 changed = bool(text) and (
@@ -9910,7 +11697,9 @@ class WaystoneOracleApp:
         finally:
             if not self._closing:
                 try:
-                    self._queue_after_id = self.root.after(100, self._drain_ui_queue)
+                    self._queue_after_id = self.root.after(
+                        UI_QUEUE_POLL_MS, self._drain_ui_queue
+                    )
                 except tk.TclError:
                     pass
 
@@ -9947,6 +11736,18 @@ class WaystoneOracleApp:
         self._update_scan_banner()
 
     def _handle_ui_message(self, kind: str, payload: Any) -> None:
+        if kind == "setup_detect_progress":
+            if self._setup_is_open():
+                var = getattr(self, "_setup_detect_status_var", None)
+                if var is not None:
+                    try:
+                        var.set(str(payload or ""))
+                    except Exception:
+                        pass
+            return
+        if kind == "setup_tabs_detected":
+            self._on_setup_tabs_detected(payload)
+            return
         if kind == "status":
             self.var_status.set(str(payload))
         elif kind == "scan_update":
@@ -9982,14 +11783,15 @@ class WaystoneOracleApp:
                 items = None
             auto_flag = self._auto_show_overlay_on_scan_done
             self._auto_show_overlay_on_scan_done = False
+            was_explicit_scan = getattr(self, "_busy_action", None) == "scan"
             if tab:
                 self._tab_cache = update_tab_cache(self._tab_cache, tab, estimates)
                 self._persist_tab_cache()
             if not self._is_active_tab_name(tab):
-                if tab:
-                    unv = sum(1 for e in estimates if e.unverified)
+                if tab and getattr(self, "_scan_completion_at", None) is None:
+                    unv = sum(1 for e in estimates if getattr(e, "unverified", False))
                     self.var_status.set(
-                        f"Onglet « {tab} » analysé en arrière-plan : "
+                        f"✅ Onglet « {tab} » analysé en arrière-plan : "
                         f"{len(estimates)} Waystone(s) ({unv} peu fiables) — en cache."
                     )
                 return
@@ -9999,6 +11801,8 @@ class WaystoneOracleApp:
                 items=items,
                 auto_show=bool(auto_flag and estimates and not self._overlay_user_hidden),
             )
+            if was_explicit_scan:
+                self._notify_scan_finished(tab=tab, estimates=estimates, all_tabs=False)
         elif kind == "scan_all_progress":
             if isinstance(payload, dict):
                 tab = str(payload.get("tab") or "")
@@ -10041,14 +11845,14 @@ class WaystoneOracleApp:
                     items=items,
                     auto_show=False,
                 )
-                unv = sum(1 for e in estimates if e.unverified)
+                unv = sum(1 for e in estimates if getattr(e, "unverified", False))
                 self.var_status.set(
-                    f"Onglet « {tab} » analysé : {len(estimates)} Waystone(s) "
+                    f"✅ Onglet « {tab} » analysé : {len(estimates)} Waystone(s) "
                     f"({unv} peu fiables)."
                 )
             elif tab:
                 self.var_status.set(
-                    f"Onglet « {tab} » analysé ({len(estimates)} Waystone(s)) — en cache."
+                    f"✅ Onglet « {tab} » analysé : {len(estimates)} Waystone(s) — en cache."
                 )
         elif kind == "scan_all_tab_error":
             data = payload if isinstance(payload, dict) else {}
@@ -10080,17 +11884,23 @@ class WaystoneOracleApp:
                     self.btn_overlay.configure(text="Masquer l'overlay")
                 except Exception:
                     pass
-            verb = "annulée" if cancelled else "terminée"
-            msg = (
-                f"Analyse de tous les onglets {verb} : "
-                f"{completed}/{total} onglet(s) analysé(s)"
+            active_tab = (self._active_tab or self._last_scan_tab or "").strip()
+            self._notify_scan_finished(
+                tab=active_tab,
+                all_tabs=True,
+                completed=completed,
+                total=total,
+                failed=failed,
+                cancelled=cancelled,
             )
-            if failed:
-                msg += f" · {failed} erreur(s)"
             if self._scan_all_failures:
-                msg += f" ({self._scan_all_failures[-1]})"
-            self.var_status.set(msg)
-            self._update_scan_banner()
+                try:
+                    status_var = getattr(self, "var_status", None)
+                    if status_var is not None:
+                        current = status_var.get() if hasattr(status_var, "get") else ""
+                        status_var.set(f"{current} ({self._scan_all_failures[-1]})")
+                except Exception:
+                    pass
         elif kind == "rates_updated":
             self._set_rates_labels(payload)
             self._broadcast_display_preferences()
@@ -10348,6 +12158,9 @@ class WaystoneOracleApp:
             self.routes_status_frame = None
             return
         self._route_status_widgets = {}
+        cache = getattr(self, "_route_status_cache", None)
+        if isinstance(cache, dict):
+            cache["rows"] = {}
         headers = ("IP / Route", "État", "Budgets rate-limit (utilisés / max)")
         for col, txt in enumerate(headers):
             tk.Label(
@@ -10398,21 +12211,33 @@ class WaystoneOracleApp:
             rows = limiter_status_rows(self.rate_limiter)
         except Exception:
             return
+        cache = getattr(self, "_route_status_cache", None)
+        if not isinstance(cache, dict):
+            cache = {}
+            self._route_status_cache = cache
+        rows_cache = cache.get("rows")
+        if not isinstance(rows_cache, dict):
+            rows_cache = {}
+            cache["rows"] = rows_cache
         health = summarize_routes_health(rows)
         health_label = getattr(self, "lbl_health", None)
         if health_label is not None:
-            try:
-                health_label.configure(
-                    text=f"● {health['text']} ▸", fg=health["color"]
-                )
-            except tk.TclError:
-                pass
+            health_sig = (f"● {health['text']} ▸", health["color"])
+            if cache.get("health") != health_sig:
+                try:
+                    health_label.configure(text=health_sig[0], fg=health_sig[1])
+                    cache["health"] = health_sig
+                except tk.TclError:
+                    pass
         diag_summary = getattr(self, "var_diag_summary", None)
         if diag_summary is not None:
-            try:
-                diag_summary.set(f"{health['text']} · {len(rows)} route(s)")
-            except tk.TclError:
-                pass
+            diag_text = f"{health['text']} · {len(rows)} route(s)"
+            if cache.get("diag") != diag_text:
+                try:
+                    diag_summary.set(diag_text)
+                    cache["diag"] = diag_text
+                except tk.TclError:
+                    pass
         frame = getattr(self, "routes_status_frame", None)
         if frame is None:
             return
@@ -10428,6 +12253,10 @@ class WaystoneOracleApp:
             self._init_routes_status_ui()
             if getattr(self, "routes_status_frame", None) is None:
                 return
+            rows_cache = cache.get("rows")
+            if not isinstance(rows_cache, dict):
+                rows_cache = {}
+                cache["rows"] = rows_cache
         for row in rows:
             rid = str(row.get("id"))
             widgets = self._route_status_widgets.get(rid)
@@ -10435,9 +12264,16 @@ class WaystoneOracleApp:
                 continue
             state_lbl, budget_lbl = widgets
             state_txt, state_color, budget_txt = route_row_details(row)
+            details = (state_txt, state_color, budget_txt)
+            previous = rows_cache.get(rid)
+            if previous == details:
+                continue
             try:
-                state_lbl.configure(text=state_txt, fg=state_color)
-                budget_lbl.configure(text=budget_txt)
+                if previous is None or previous[:2] != details[:2]:
+                    state_lbl.configure(text=state_txt, fg=state_color)
+                if previous is None or previous[2] != budget_txt:
+                    budget_lbl.configure(text=budget_txt)
+                rows_cache[rid] = details
             except tk.TclError:
                 pass
 
@@ -10513,6 +12349,7 @@ class WaystoneOracleApp:
             )
             self._persist_tab_cache()
         self._snapshot_dirty = False
+        self._clear_scan_completion_state(update_banner=False)
         self._refresh_table_stats()
         self._update_scan_banner()
         unv = sum(1 for e in estimates if e.unverified)
@@ -10521,27 +12358,158 @@ class WaystoneOracleApp:
         )
         return True
 
+    def _set_window_title_completed(self, completed: bool, title_override: str = "") -> None:
+        root = getattr(self, "root", None)
+        if root is None:
+            return
+        base = str(getattr(self, "_base_window_title", "") or "WaystoneOracle")
+        try:
+            if completed:
+                override = str(title_override or "").strip()
+                if override:
+                    if override.startswith("✅ "):
+                        root.title(override)
+                    else:
+                        root.title(f"✅ {override}")
+                else:
+                    root.title(f"✅ Analyse terminée — {base}")
+            else:
+                root.title(base)
+        except Exception:
+            pass
+
+    def _clear_scan_completion_state(self, *, update_banner: bool = True) -> None:
+        self._scan_completion_at = None
+        self._set_window_title_completed(False)
+        if update_banner:
+            self._update_scan_banner()
+
+    def _notify_scan_finished(
+        self,
+        *,
+        tab: str = "",
+        estimates: list[Any] | None = None,
+        all_tabs: bool = False,
+        completed: int = 0,
+        total: int = 0,
+        failed: int = 0,
+        cancelled: bool = False,
+    ) -> None:
+        """Make scan completion unmistakable (banner, title, status, toast)."""
+        self._scan_completion_at = time.time()
+        self._last_scan_restored = False
+        est_list = list(estimates or [])
+        if estimates is not None and not all_tabs:
+            self.estimates = est_list
+        count = len(est_list)
+        unverified = sum(1 for e in est_list if getattr(e, "unverified", False))
+        base = str(getattr(self, "_base_window_title", "") or "WaystoneOracle")
+        if all_tabs:
+            toast_title, summary = format_scan_all_completion_summary(
+                completed, total, failed, cancelled
+            )
+            status_text = f"{toast_title} — {summary}"
+            toast_lines = [summary]
+            if failed and not cancelled:
+                failures = getattr(self, "_scan_all_failures", None) or []
+                if failures:
+                    toast_lines.append(f"Dernière erreur : {failures[-1]}")
+            toast_lines.append("Vous pouvez consulter les résultats dans le tableau.")
+            if cancelled:
+                title_override = f"Analyse annulée — {base}"
+            elif failed:
+                title_override = f"Analyse terminée avec erreurs — {base}"
+            else:
+                title_override = f"Analyse terminée — {base}"
+            toast_color = "#F59E0B" if (failed or cancelled) else "#22C55E"
+        else:
+            summary = format_scan_completion_summary(tab, count, unverified)
+            toast_title = "✅ Analyse terminée"
+            status_text = f"✅ Analyse terminée : {summary}"
+            toast_lines = [
+                summary,
+                "Vous pouvez consulter les résultats dans le tableau.",
+            ]
+            title_override = f"Analyse terminée — {base}"
+            toast_color = "#22C55E"
+
+        status_var = getattr(self, "var_status", None)
+        if status_var is not None:
+            try:
+                status_var.set(status_text)
+            except Exception:
+                pass
+
+        self._set_window_title_completed(True, title_override)
+        self._update_scan_banner()
+
+        toast = getattr(self, "toast", None)
+        show_notice = getattr(toast, "show_notice", None) if toast is not None else None
+        if callable(show_notice):
+            try:
+                show_notice(
+                    toast_title,
+                    toast_lines,
+                    duration_ms=6000,
+                    color=toast_color,
+                )
+            except Exception:
+                pass
+
     def _update_scan_banner(self) -> None:
         if not hasattr(self, "var_scan_banner"):
             return
-        unv = sum(1 for e in getattr(self, "estimates", []) if e.unverified)
+        in_progress = bool(
+            getattr(self, "_busy", False)
+            and getattr(self, "_busy_action", None) in ("scan", "scan_all")
+        )
+        restored = bool(getattr(self, "_last_scan_restored", False))
+        finished = bool(
+            getattr(self, "_scan_completion_at", None) is not None
+            and not restored
+            and not in_progress
+        )
+        unv = sum(
+            1 for e in getattr(self, "estimates", []) if getattr(e, "unverified", False)
+        )
         text = format_scan_banner(
-            in_progress=bool(
-                self._busy and self._busy_action in ("scan", "scan_all")
-            ),
-            restored=self._last_scan_restored,
-            last_scan_at=self._last_scan_at,
+            in_progress=in_progress,
+            restored=restored,
+            last_scan_at=getattr(self, "_last_scan_at", None),
             now=time.time(),
-            tab=self._last_scan_tab or (self._active_tab or ""),
+            tab=getattr(self, "_last_scan_tab", "") or (getattr(self, "_active_tab", "") or ""),
             count=len(getattr(self, "estimates", [])),
             unverified=unv,
+            finished=finished,
         )
-        if text != self._last_banner_text:
+        if text != getattr(self, "_last_banner_text", None):
             self._last_banner_text = text
             try:
                 self.var_scan_banner.set(text)
-            except tk.TclError:
+            except Exception:
                 pass
+        if finished:
+            bg, fg = "#14532D", "#DCFCE7"
+        elif in_progress:
+            bg, fg = "#78350F", "#FDE68A"
+        else:
+            bg, fg = "#1E293B", "#FDE68A"
+        style = (bg, fg)
+        if style == getattr(self, "_last_banner_style", None):
+            return
+        banner_frame = getattr(self, "_banner_frame", None)
+        if banner_frame is not None:
+            try:
+                banner_frame.configure(bg=bg)
+            except Exception:
+                pass
+        banner_label = getattr(self, "_lbl_scan_banner", None)
+        if banner_label is not None:
+            try:
+                banner_label.configure(bg=bg, fg=fg)
+            except Exception:
+                pass
+        self._last_banner_style = style
 
     def _update_action_buttons(self) -> None:
         if not hasattr(self, "btn_scan"):
@@ -11083,7 +13051,7 @@ class WaystoneOracleApp:
             "_settings_window",
             "_diagnostics_window",
             "_onboarding_window",
-            "_guide_window",
+            "_setup_window",
             "_proxy_manager_window",
         ):
             win = getattr(self, window_attr, None)
@@ -11097,7 +13065,8 @@ class WaystoneOracleApp:
         for aid in (
             getattr(self, "_queue_after_id", None),
             getattr(self, "_onboarding_after_id", None),
-            getattr(self, "_guide_after_id", None),
+            getattr(self, "_setup_after_id", None),
+            getattr(self, "_setup_cal_after_id", None),
             getattr(self, "_clip_after_id", None),
             getattr(self, "_warmer_after_id", None),
             getattr(self, "_rates_after_id", None),

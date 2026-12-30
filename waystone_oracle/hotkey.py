@@ -647,7 +647,7 @@ class CtrlCHotkeyWatcher:
         gate: CtrlCGate | None = None,
         *,
         ttl_seconds: float = CTRL_C_GATE_TTL_SECONDS,
-        fallback_poll_interval: float = 0.015,
+        fallback_poll_interval: float = 0.025,
     ) -> None:
         self.gate = gate if gate is not None else CtrlCGate(ttl_seconds=ttl_seconds)
         self._fallback_poll_interval = max(0.005, float(fallback_poll_interval))
@@ -899,16 +899,16 @@ class CtrlCHotkeyWatcher:
                 ctrl_down = _async_key_down(
                     api, VK_CONTROL, VK_LCONTROL, VK_RCONTROL
                 )
-                alt_down = _async_key_down(api, VK_MENU, VK_LMENU, VK_RMENU)
-                shift_down = _async_key_down(
-                    api, VK_SHIFT, VK_LSHIFT, VK_RSHIFT
-                )
-                win_down = _async_key_down(api, VK_LWIN, VK_RWIN)
                 pressed: set[int] = set()
-                for vk in range(VK_A, VK_Z + 1):
-                    if api.get_async_key_state(vk) & 0x8000:
-                        pressed.add(vk)
                 if ctrl_down:
+                    alt_down = _async_key_down(api, VK_MENU, VK_LMENU, VK_RMENU)
+                    shift_down = _async_key_down(
+                        api, VK_SHIFT, VK_LSHIFT, VK_RSHIFT
+                    )
+                    win_down = _async_key_down(api, VK_LWIN, VK_RWIN)
+                    for vk in range(VK_A, VK_Z + 1):
+                        if api.get_async_key_state(vk) & 0x8000:
+                            pressed.add(vk)
                     modifiers_held = alt_down or shift_down or win_down
                     for vk in sorted(pressed - previous):
                         letter = chr(vk)

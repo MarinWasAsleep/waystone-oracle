@@ -36,6 +36,7 @@
   "comparables_fetch_ids": 10,
   "onboarding_completed": false,
   "guide_onboarding_completed": false,
+  "setup_wizard_completed": false,
   "check_updates_on_startup": true,
   "update_repo": "MarinWasAsleep/waystone-oracle",
   "stash_scan_min_tier": 15,
