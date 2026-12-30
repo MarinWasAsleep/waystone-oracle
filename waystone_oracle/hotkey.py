@@ -40,6 +40,7 @@ VK_A = 0x41
 VK_Z = 0x5A
 ACTION_INVENTORY_TOGGLE = "inventory_toggle"
 ACTION_INVENTORY_CLEAR = "inventory_clear"
+ACTION_PASTE = "paste"  # a real Ctrl+V: the next chained price note is due
 CTRL_KEY_VKS = frozenset({VK_CONTROL, VK_LCONTROL, VK_RCONTROL})
 ALT_KEY_VKS = frozenset({VK_MENU, VK_LMENU, VK_RMENU})
 SHIFT_KEY_VKS = frozenset({VK_SHIFT, VK_LSHIFT, VK_RSHIFT})
@@ -167,6 +168,8 @@ class CtrlCGate:
                     self._last_chord = "+".join(mods + ["C"])
                 else:
                     self._last_chord = ch
+                if ch == "V" and allow_action and not (alt_down or shift_down or win_down):
+                    self._actions.append(ACTION_PASTE)
                 if allow_action and alt_down and not (shift_down or win_down):
                     if ch == "I":
                         self._actions.append(ACTION_INVENTORY_TOGGLE)

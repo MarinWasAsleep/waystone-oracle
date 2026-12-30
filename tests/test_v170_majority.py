@@ -57,6 +57,6 @@ def test_a_recent_live_check_wins_over_the_local_estimate(tmp_path: Path) -> Non
     assert (estimate.quick_sell, estimate.market_price) == (54.0, 62.0)
     assert not needs_live and not estimate.unverified
 
-    now[0] += 2 * 3600
+    now[0] += 7 * 3600
     later, _ = pricer.evaluate_local(item, league="L")
     assert later.market_price != 62.0

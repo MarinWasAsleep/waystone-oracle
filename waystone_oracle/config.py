@@ -45,6 +45,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "inventory_live_initial_batch": 12,
     "inventory_live_followup_batch": 3,
     "inventory_live_followup_delay_seconds": 60,
+    "live_quote_valid_hours": 6,
+    "slow_verify_delay_seconds": 20,
     "exact_search_min_chaos": 10.0,
     "sell_threshold_chaos": 0.0,
     "max_auto_live_per_scan": 3,

@@ -278,6 +278,14 @@ Sans vérification en ligne, le prix reste une estimation locale, souvent très 
 
 Les taux viennent du flux public officiel de GGG des échanges de monnaie **réellement conclus** (`web.poecdn.com/api/currency-exchange/poe2`), sans compte. L'application le vérifie **toutes les 30 minutes** (`currency_rates_ttl_minutes`) ; GGG le publie **une fois par heure**, avec l'heure précédente. Les annonces déjà enregistrées en Divine ou Exalted sont reconverties au nouveau taux.
 
+## Sélection, vérification lente et nouveautés (1.8.0)
+
+- **Ctrl+clic** ou **glisser** sur la liste pour choisir plusieurs Waystones ; « Vérifier en ligne (N) » ne contrôle qu'elles.
+- **« Vérifier lentement les incertains »** : une recherche toutes les 20 s environ (`slow_verify_delay_seconds`), les plus chères d'abord ; pause de 10 min si le site limite les requêtes.
+- **« Notes à la chaîne »** : après chaque Ctrl+V, la note suivante est copiée et sa case est entourée sur l'overlay.
+- Un prix vérifié en ligne reste valable **6 heures** (`live_quote_valid_hours`).
+- **Quoi de neuf** : un panneau s'affiche une fois après chaque mise à jour (`waystone_oracle/whats_new.py`).
+
 ## Interface 1.6.0
 
 - **Barre principale allégée** : onglet, Analyser, Tout analyser, overlay, Paramètres et **? Aide**. Les outils d'inventaire et les IP externes sont sous « Inventaire et outils ▾ ».
@@ -294,7 +302,7 @@ Les taux viennent du flux public officiel de GGG des échanges de monnaie **rée
 
 ## Mise à jour GitHub
 
-- Version locale : fichier `VERSION` à la racine et `waystone_oracle/__init__.__version__` (actuellement **1.7.1**). Les deux doivent être incrémentés ensemble.
+- Version locale : fichier `VERSION` à la racine et `waystone_oracle/__init__.__version__` (actuellement **1.8.0**). Les deux doivent être incrémentés ensemble.
 - Bouton **`↻ MAJ`** dans la barre principale ; vérification automatique au démarrage si `check_updates_on_startup` est vrai (défaut), ~4 s après le lancement.
 - Dépôt configurable via `update_repo` (défaut `MarinWasAsleep/waystone-oracle`, format `owner/name` validé).
 - Vérification : lecture de `https://raw.githubusercontent.com/<repo>/main/VERSION` et comparaison numérique avec la version locale.

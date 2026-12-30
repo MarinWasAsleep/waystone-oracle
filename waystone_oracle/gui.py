@@ -16,13 +16,14 @@ import tkinter as tk
 from tkinter import messagebox, scrolledtext, ttk
 import traceback
 import webbrowser
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from waystone_oracle import __version__ as APP_VERSION
 from waystone_oracle import proxy_setup
 from waystone_oracle import updater
-from waystone_oracle import ui_theme
+from waystone_oracle import ui_theme, whats_new
 from waystone_oracle.config import (
     is_windows_startup_enabled,
     load_config,
@@ -3291,6 +3292,13 @@ class WaystoneOracleApp:
             self._setup_after_id = self.root.after(
                 ONBOARDING_DELAY_MS, self._maybe_show_setup_onboarding
             )
+        # "What's new" panel, once after each update. A first-time user gets the
+        # setup wizard instead: nothing is new to them.
+        self._whats_new_after_id = None
+        if should_show_setup_onboarding(self.config, False, self._closing):
+            whats_new.write_seen(self.cache_dir, APP_VERSION)
+        elif not start_minimized:
+            self._whats_new_after_id = self.root.after(900, self._show_whats_new)
         # Silent startup update check (opt-out via check_updates_on_startup).
         self._auto_update_after_id = self.root.after(4000, self._auto_check_updates)
 
@@ -6108,15 +6116,29 @@ class WaystoneOracleApp:
         self.btn_verify_uncertain = bulk_frame.add(
             tk.Button(
                 bulk_frame,
-                text="Vérifier les incertains",
+                text="Vérifier lentement les incertains",
                 state=tk.DISABLED,
-                command=self._verify_uncertain,
+                command=self._toggle_slow_verify,
+            )
+        )
+        self.btn_note_chain = bulk_frame.add(
+            tk.Button(
+                bulk_frame,
+                text="Notes à la chaîne",
+                state=tk.DISABLED,
+                command=self._toggle_note_chain,
             )
         )
         ui_theme.style_button(self.btn_clear_selection)
         ui_theme.style_button(self.btn_select_all)
         ui_theme.style_button(self.btn_verify_uncertain)
-        for small in (self.btn_clear_selection, self.btn_select_all, self.btn_verify_uncertain):
+        ui_theme.style_button(self.btn_note_chain)
+        for small in (
+            self.btn_clear_selection,
+            self.btn_select_all,
+            self.btn_verify_uncertain,
+            self.btn_note_chain,
+        ):
             small.configure(pady=3, padx=10)
 
         # --- Persistent scan/restored age banner ---
@@ -6206,7 +6228,7 @@ class WaystoneOracleApp:
         xsb.grid(row=1, column=0, sticky="ew")
         tk.Label(
             left_frame,
-            text="? = à vérifier avant de vendre  ·  ≈ approximation  ·  ≥ au moins  ·  c = Chaos Orb",
+            text="Ctrl+clic ou glisser : choisir plusieurs lignes  ·  ? = à vérifier  ·  ≈ approximation  ·  ≥ au moins  ·  c = Chaos",
             bg="#111827",
             fg=ui_theme.MUTED,
             font=("Segoe UI", 8),
@@ -6224,6 +6246,9 @@ class WaystoneOracleApp:
         self.tree.bind("<Double-1>", self._on_tree_double_click)
         self.tree.bind("<Return>", lambda _e: self._verify_selected_live())
         self.tree.bind("<Button-3>", self._on_tree_context_menu)
+        self.tree.bind("<ButtonPress-1>", self._on_swipe_start, add="+")
+        self.tree.bind("<B1-Motion>", self._on_swipe_motion, add="+")
+        self.tree.bind("<ButtonRelease-1>", self._on_swipe_end, add="+")
         self.tree.bind("<Control-Shift-C>", lambda _e: self._copy_price_note())
 
         # --- Right: Side Comparables Panel (vertically scrollable) ---
@@ -10997,6 +11022,9 @@ class WaystoneOracleApp:
     def _handle_hotkey_action(self, action: str) -> None:
         if getattr(self, "_closing", False):
             return
+        if action == "paste":
+            self._advance_note_chain()
+            return
         if action == "inventory_toggle":
             self._toggle_inventory_hover()
         elif action == "inventory_clear":
@@ -11344,6 +11372,10 @@ class WaystoneOracleApp:
         threading.Thread(target=worker, daemon=True, name="AllTabsScanWorker").start()
 
     def _verify_selected_live(self) -> None:
+        chosen = self._selected_checkable()
+        if len(chosen) > 1:
+            self._start_verify_queue([est.item for est in chosen])
+            return
         if self._busy or self.selected_estimate is None:
             return
         target_item = self.selected_estimate.item
@@ -11958,6 +11990,8 @@ class WaystoneOracleApp:
                 return
             # Progressive updates never auto-show the overlay or save a snapshot.
             self._apply_scan_results(estimates, show_overlay=False)
+        elif kind == "verify_step":
+            self._on_verify_step(*payload)
         elif kind == "scan_done":
             if isinstance(payload, dict):
                 tab = str(
@@ -12758,7 +12792,7 @@ class WaystoneOracleApp:
             except tk.TclError:
                 pass
         try:
-            verify_label = "Vérifier en ligne"
+            verify_label = self._verify_button_label()
             if busy and action == "verify":
                 self.btn_verify_live.configure(state=tk.DISABLED, text="Vérification...")
             else:
@@ -13276,24 +13310,410 @@ class WaystoneOracleApp:
         text.tag_configure(
             "title", font=("Segoe UI", 12, "bold"), foreground=ui_theme.ACCENT, spacing3=4
         )
-        for title, body in ui_theme.HELP_SECTIONS:
+        latest = tuple(
+            (f"Nouveautés {version} : {title}", text)
+            for version, items in whats_new.WHATS_NEW[:1]
+            for title, text in items
+        )
+        for title, body in ui_theme.HELP_SECTIONS + latest:
             text.insert(tk.END, f"{title}\n", "title")
             text.insert(tk.END, f"{body}\n\n")
         text.configure(state=tk.DISABLED)
+
+    # ------------------------------------------------------------------
+    # Selection, slow online checks and chained price notes
+    # ------------------------------------------------------------------
+
+    def _selected_estimates(self) -> list[PriceEstimate]:
+        tree = getattr(self, "tree", None)
+        if tree is None:
+            return []
+        chosen: list[PriceEstimate] = []
+        for iid in tree.selection():
+            try:
+                index = int(iid)
+            except ValueError:
+                continue
+            if 0 <= index < len(self.estimates):
+                chosen.append(self.estimates[index])
+        return chosen
+
+    def _selected_checkable(self) -> list[PriceEstimate]:
+        return [e for e in self._selected_estimates() if e.item.tier >= 15]
+
+    def _verify_button_label(self) -> str:
+        count = len(self._selected_checkable())
+        return f"Vérifier en ligne ({count})" if count > 1 else "Vérifier en ligne"
+
+    def _on_swipe_start(self, event: Any) -> None:
+        self._swipe = None
+        if self.tree.identify_region(event.x, event.y) not in ("cell", "tree"):
+            return
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return
+        # Runs before Treeview's own click handling: the selection is still the old one.
+        base = set(self.tree.selection())
+        ctrl = bool(event.state & 0x0004)
+        self._swipe = (row, base, ctrl, ctrl and row in base)
+
+    def _on_swipe_motion(self, event: Any) -> None:
+        if getattr(self, "_swipe", None) is None:
+            return
+        anchor, base, ctrl, removing = self._swipe
+        height = self.tree.winfo_height()
+        if event.y < 30:
+            self.tree.yview_scroll(-1, "units")
+        elif event.y > height - 10:
+            self.tree.yview_scroll(1, "units")
+        row = self.tree.identify_row(min(max(event.y, 30), height - 10))
+        rows = list(self.tree.get_children())
+        if not row or anchor not in rows:
+            return
+        first, last = sorted((rows.index(anchor), rows.index(row)))
+        span = set(rows[first : last + 1])
+        if ctrl:
+            wanted = base - span if removing else base | span
+        else:
+            wanted = span
+        ordered = [iid for iid in rows if iid in wanted]
+        if ordered:
+            self.tree.selection_set(*ordered)
+        else:
+            self.tree.selection_remove(*self.tree.selection())
+
+    def _on_swipe_end(self, _event: Any) -> None:
+        self._swipe = None
+
+    def _slow_verify_delay_ms(self) -> int:
+        try:
+            seconds = float(self.config.get("slow_verify_delay_seconds", 20))
+        except (TypeError, ValueError):
+            seconds = 20.0
+        return int(max(5.0, seconds) * 1000)
+
+    def _verify_running(self) -> bool:
+        return bool(
+            getattr(self, "_verify_queue", None)
+            or getattr(self, "_verify_in_flight", False)
+        )
+
+    def _toggle_slow_verify(self) -> None:
+        if self._verify_running():
+            self._stop_verify_queue("Vérification arrêtée.")
+            return
+        targets = sorted(
+            (e for e in self.estimates if needs_online_check(e) and e.item.tier >= 15),
+            key=lambda e: -(e.market_price or 0.0),
+        )
+        self._start_verify_queue([e.item for e in targets])
+
+    def _start_verify_queue(self, items: list[Any]) -> None:
+        """Check Waystones online one by one, slowly, while the app stays usable."""
+        if not items:
+            return
+        if self._verify_running():
+            known = {item_identity(i) for i in self._verify_queue}
+            extra = [i for i in items if item_identity(i) not in known]
+            # Waystones picked by hand jump the queue.
+            self._verify_queue[:0] = extra
+            self._verify_total += len(extra)
+            self.var_status.set(f"{len(extra)} Waystone(s) ajoutée(s) en tête de file.")
+        else:
+            self._verify_queue = list(items)
+            self._verify_total = len(items)
+            self._verify_done = 0
+            self._verify_failures = 0
+            self._verify_seen: dict[tuple[Any, ...], PriceEstimate] = {}
+            self._verify_token = getattr(self, "_verify_token", 0) + 1
+            self._verify_tab = str(
+                self._last_scan_tab or self._active_tab or ""
+            ).strip()
+            minutes = max(1, round(len(items) * self._slow_verify_delay_ms() / 60_000))
+            self.var_status.set(
+                f"Vérification de {len(items)} Waystone(s), environ {minutes} min. "
+                "L'application reste utilisable."
+            )
+            self._schedule_verify_step(0)
+        self._update_action_buttons()
+
+    def _schedule_verify_step(self, delay_ms: int) -> None:
+        self._cancel_verify_timer()
+        if not self._closing:
+            self._verify_after_id = self.root.after(delay_ms, self._verify_step)
+
+    def _cancel_verify_timer(self) -> None:
+        after_id = getattr(self, "_verify_after_id", None)
+        self._verify_after_id = None
+        if after_id:
+            try:
+                self.root.after_cancel(after_id)
+            except tk.TclError:
+                pass
+
+    def _stop_verify_queue(self, message: str) -> None:
+        self._cancel_verify_timer()
+        self._verify_queue = []
+        self._verify_in_flight = False
+        # A request still on its way answers to an old token and is dropped.
+        self._verify_token = getattr(self, "_verify_token", 0) + 1
+        self.var_status.set(message)
+        self._update_action_buttons()
+
+    def _verify_step(self) -> None:
+        self._verify_after_id = None
+        if self._closing or not self._verify_queue:
+            return
+        if self._busy or getattr(self, "_verify_in_flight", False):
+            self._schedule_verify_step(2000)
+            return
+        item = self._verify_queue.pop(0)
+        key = (
+            item.tier,
+            item.corrupted,
+            item.revives_zero,
+            item.rarity,
+            item.stats.as_tuple(),
+        )
+        token = self._verify_token
+        if key in self._verify_seen:
+            # Same stats as one just checked: same market, no second request.
+            self._on_verify_step(
+                token, item, key, replace(self._verify_seen[key], item=item), None, False
+            )
+            return
+        self._verify_in_flight = True
+
+        def worker() -> None:
+            try:
+                est = self.pricer.verify_single_item_live(item)
+                self.ui_queue.put(("verify_step", (token, item, key, est, None, True)))
+            except Exception as exc:
+                self.ui_queue.put(
+                    ("verify_step", (token, item, key, None, str(exc), True))
+                )
+
+        threading.Thread(target=worker, daemon=True, name="SlowVerify").start()
+
+    def _on_verify_step(
+        self,
+        token: int,
+        item: Any,
+        key: tuple[Any, ...],
+        est: PriceEstimate | None,
+        error: str | None,
+        requested: bool,
+    ) -> None:
+        if token != getattr(self, "_verify_token", 0):
+            return
+        self._verify_in_flight = False
+        delay = self._slow_verify_delay_ms() if requested else 10
+        if est is None:
+            text = str(error or "")
+            if "429" in text or "blocked" in text.lower() or "limit" in text.lower():
+                self._verify_queue.insert(0, item)
+                self.var_status.set(
+                    "Le site limite les requêtes : vérification en pause 10 min, "
+                    "puis elle reprend seule."
+                )
+                self._schedule_verify_step(600_000)
+                self._update_action_buttons()
+                return
+            self._verify_failures += 1
+            if self._verify_failures >= 3:
+                self._stop_verify_queue(f"Vérification interrompue : {text}")
+                return
+        else:
+            self._verify_failures = 0
+            self._verify_seen[key] = est
+            self._apply_checked_estimate(est)
+        self._verify_done += 1
+        if self._verify_queue:
+            left = len(self._verify_queue)
+            self.var_status.set(
+                f"Vérifié {self._verify_done}/{self._verify_total} — "
+                f"il reste {left} Waystone(s)."
+            )
+            self._schedule_verify_step(delay)
+        else:
+            self.var_status.set(
+                f"✅ Vérification terminée : {self._verify_done} Waystone(s)."
+            )
+        self._update_action_buttons()
+
+    def _apply_checked_estimate(self, est: PriceEstimate) -> None:
+        identity = item_identity(est)
+
+        def swapped(estimates: list[PriceEstimate]) -> list[PriceEstimate]:
+            return [est if item_identity(e) == identity else e for e in estimates]
+
+        tab = self._verify_tab
+        if not tab or self._is_active_tab_name(tab):
+            self.estimates = swapped(self.estimates)
+            self._snapshot_dirty = True
+            self._refresh_table_view(
+                preserve_selection=True,
+                fallback_select_first=False,
+                keep_external_detail=True,
+            )
+            self.overlay.set_estimates(self.estimates)
+            current = self.estimates
+        else:
+            entry = self._tab_cache.get(tab) or {}
+            current = swapped(list(entry.get("estimates") or []))
+        if tab and current:
+            self._tab_cache = update_tab_cache(self._tab_cache, tab, current)
+            self._persist_tab_cache()
+
+    def _note_chain_targets(self) -> list[PriceEstimate]:
+        chosen = self._selected_estimates()
+        if len(chosen) < 2:
+            chosen = [
+                self.estimates[int(iid)]
+                for iid in self.tree.get_children()
+                if int(iid) < len(self.estimates)
+            ]
+        currency, div, exa = self._display_context()
+        priced = [e for e in chosen if format_price_note(e, currency, div, exa)]
+        # Stash order, so the player walks the tab once.
+        return sorted(
+            priced,
+            key=lambda e: (
+                e.item.x if e.item.x is not None else 999,
+                e.item.y if e.item.y is not None else 999,
+            ),
+        )
+
+    def _toggle_note_chain(self) -> None:
+        if getattr(self, "_chain", None):
+            self._stop_note_chain("Notes à la chaîne arrêtées.")
+            return
+        targets = self._note_chain_targets()
+        if not targets:
+            self.var_status.set("Aucune Waystone avec un prix à copier.")
+            return
+        self._chain = targets
+        self._chain_index = 0
+        self._chain_pending = False
+        self._load_chain_note()
+
+    def _stop_note_chain(self, message: str) -> None:
+        self._chain = []
+        self._chain_pending = False
+        self.overlay.set_highlight(None)
+        self.var_status.set(message)
+        self._update_action_buttons()
+
+    def _load_chain_note(self) -> None:
+        self._chain_pending = False
+        if not getattr(self, "_chain", None) or self._closing:
+            return
+        if self._chain_index >= len(self._chain):
+            self._stop_note_chain("✅ Toutes les notes ont été copiées.")
+            return
+        est = self._chain[self._chain_index]
+        currency, div, exa = self._display_context()
+        note, warning = format_price_note(est, currency, div, exa) or ("", "")
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(note)
+        except tk.TclError:
+            self._stop_note_chain("Copie impossible : presse-papiers occupé.")
+            return
+        self.overlay.set_highlight((est.item.x, est.item.y))
+        try:
+            self.toast.show_estimate(est)
+        except Exception:
+            pass
+        suffix = f" — attention, {warning}" if warning else ""
+        self.var_status.set(
+            f"{self._chain_index + 1}/{len(self._chain)} · case "
+            f"({est.item.x},{est.item.y}) : {note} — collez avec Ctrl+V, "
+            f"la suivante se prépare seule{suffix}"
+        )
+        self._update_action_buttons()
+
+    def _advance_note_chain(self) -> None:
+        if not getattr(self, "_chain", None) or self._chain_pending:
+            return
+        self._chain_pending = True
+        self._chain_index += 1
+        # Let the game read the clipboard before it is replaced.
+        self.root.after(400, self._load_chain_note)
 
     def _update_uncertain_button(self) -> None:
         button = getattr(self, "btn_verify_uncertain", None)
         if button is None:
             return
-        count = sum(1 for e in self.estimates if needs_online_check(e))
-        label = f"Vérifier les incertains ({count})" if count else "Vérifier les incertains"
+        if self._verify_running():
+            text = f"Arrêter la vérification ({self._verify_done}/{self._verify_total})"
+            state = tk.NORMAL
+        else:
+            count = sum(1 for e in self.estimates if needs_online_check(e))
+            text = "Vérifier lentement les incertains"
+            if count:
+                text = f"{text} ({count})"
+            state = tk.NORMAL if count else tk.DISABLED
+        chain = getattr(self, "_chain", None)
         try:
-            button.configure(
-                text=label,
-                state=tk.NORMAL if count and not self._busy else tk.DISABLED,
+            button.configure(text=text, state=state)
+            self.btn_note_chain.configure(
+                text=(
+                    f"Arrêter les notes ({self._chain_index + 1}/{len(chain)})"
+                    if chain
+                    else "Notes à la chaîne"
+                ),
+                state=tk.NORMAL if self.estimates else tk.DISABLED,
             )
-        except tk.TclError:
+        except (tk.TclError, AttributeError):
             pass
+
+    def _show_whats_new(self) -> None:
+        self._whats_new_after_id = None
+        notes = whats_new.pending_notes(
+            whats_new.read_seen(self.cache_dir), APP_VERSION
+        )
+        if not notes or self._closing:
+            return
+        window = tk.Toplevel(self.root, bg=ui_theme.SURFACE)
+        self._whats_new_window = window
+        window.title("Quoi de neuf — WaystoneOracle")
+        window.resizable(False, False)
+        window.transient(self.root)
+        ui_theme.dark_title_bar(window)
+        body = tk.Frame(window, bg=ui_theme.SURFACE, padx=26, pady=20)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        def line(text: str, font: tuple[Any, ...], color: str, top: int) -> None:
+            tk.Label(
+                body,
+                text=text,
+                font=font,
+                fg=color,
+                bg=ui_theme.SURFACE,
+                wraplength=500,
+                justify=tk.LEFT,
+                anchor="w",
+            ).pack(fill=tk.X, pady=(top, 0))
+
+        line(f"Quoi de neuf dans la {APP_VERSION}", ("Segoe UI", 15, "bold"), ui_theme.TEXT, 0)
+        for _version, items in notes:
+            for title, text in items:
+                line(title, ("Segoe UI", 10, "bold"), ui_theme.ACCENT, 14)
+                line(text, ("Segoe UI", 10), ui_theme.TEXT, 2)
+        close = tk.Button(body, text="C'est compris", command=window.destroy)
+        ui_theme.style_button(close, "primary")
+        close.configure(font=("Segoe UI", 10, "bold"), padx=18, pady=6)
+        close.pack(anchor="e", pady=(18, 0))
+        window.bind("<Escape>", lambda _e: window.destroy())
+        window.bind("<Return>", lambda _e: window.destroy())
+        window.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - window.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() + 80
+        window.geometry(f"+{max(0, x)}+{max(0, y)}")
+        window.lift()
+        close.focus_set()
+        whats_new.write_seen(self.cache_dir, APP_VERSION)
 
     def _update_empty_state(self) -> None:
         label = getattr(self, "lbl_table_empty", None)
@@ -13311,56 +13731,6 @@ class WaystoneOracleApp:
                 label.place(relx=0.5, rely=0.45, anchor="center")
         except tk.TclError:
             pass
-
-    def _verify_uncertain(self) -> None:
-        """Check the next batch of uncertain Waystones of the current tab online."""
-        if self._busy:
-            return
-        current = list(self.estimates)
-        targets = [e.item for e in current if needs_online_check(e)]
-        if not targets:
-            return
-        tab = (self._last_scan_tab or self._active_tab or "").strip()
-        self._busy = True
-        self._busy_action = "scan"
-        self._clear_scan_completion_state(update_banner=False)
-        self._scan_summary = ""
-        self._update_action_buttons()
-        self._update_scan_banner()
-        self.var_status.set(f"Vérification en ligne de {len(targets)} Waystone(s)...")
-
-        def worker() -> None:
-            try:
-                checked = self.pricer.price_batch(
-                    targets,
-                    on_progress=lambda msg: self.ui_queue.put(("status", msg)),
-                    stop_on_api_error=True,
-                )
-                by_item = {id(e.item): e for e in checked}
-                merged = [by_item.get(id(e.item), e) for e in current]
-                stats = dict(getattr(self.pricer, "last_scan_stats", None) or {})
-                stats["total"] = len(merged)
-                stats["verified"] = sum(
-                    1 for e in merged if getattr(e, "live_results", None)
-                )
-                stats["uncertain"] = sum(1 for e in merged if needs_online_check(e))
-                self.ui_queue.put(
-                    (
-                        "scan_done",
-                        {
-                            "tab": tab,
-                            "estimates": merged,
-                            "items": [e.item for e in merged],
-                            "summary": ui_theme.scan_summary(stats),
-                        },
-                    )
-                )
-            except Exception as exc:
-                self.ui_queue.put(("error", str(exc)))
-            finally:
-                self.ui_queue.put(("idle", None))
-
-        threading.Thread(target=worker, daemon=True, name="VerifyUncertain").start()
 
     def _copy_price_note(self) -> None:
         currency, div, exa = self._display_context()
@@ -13387,8 +13757,9 @@ class WaystoneOracleApp:
         row = self.tree.identify_row(event.y)
         if not row:
             return
-        self.tree.selection_set(row)
-        self._on_select_row(None)
+        if row not in self.tree.selection():
+            self.tree.selection_set(row)
+            self._on_select_row(None)
         menu = tk.Menu(self.tree, tearoff=0)
         menu.add_command(
             label="Copier la note de prix",
@@ -13401,7 +13772,7 @@ class WaystoneOracleApp:
             command=self._open_selected_trade_url,
         )
         menu.add_command(
-            label="Vérifier en live",
+            label=self._verify_button_label(),
             accelerator="Entrée",
             command=self._verify_selected_live,
         )
@@ -13459,6 +13830,8 @@ class WaystoneOracleApp:
             getattr(self, "_clip_after_id", None),
             getattr(self, "_warmer_after_id", None),
             getattr(self, "_rates_after_id", None),
+            getattr(self, "_verify_after_id", None),
+            getattr(self, "_whats_new_after_id", None),
             getattr(self, "_routes_after_id", None),
             getattr(self, "_auto_update_after_id", None),
             getattr(self, "_inventory_hover_after_id", None),

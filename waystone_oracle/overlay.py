@@ -2038,11 +2038,14 @@ class StashOverlayWindow:
 
     HEADER_H = 18  # compact tab strip above the grid (never covers stash cells)
     MONITOR_POLL_MS = 3000
+    highlight_cell: tuple[int, int] | None = None
 
     def __init__(self, root: tk.Tk, stash_cfg: dict[str, Any]) -> None:
         self.root = root
         self.stash_cfg = dict(stash_cfg)
         self.estimates: list[PriceEstimate] = []
+        # Stash cell to point at (chained price notes).
+        self.highlight_cell: tuple[int, int] | None = None
         self.visible = False
         self.win: tk.Toplevel | None = None
         self.canvas: tk.Canvas | None = None
@@ -2264,6 +2267,11 @@ class StashOverlayWindow:
             if self.visible:
                 self.redraw()
 
+    def set_highlight(self, cell: tuple[int, int] | None) -> None:
+        self.highlight_cell = cell
+        if self.visible:
+            self.redraw()
+
     def set_estimates(self, estimates: list[PriceEstimate]) -> None:
         self.estimates = list(estimates)
         if self.visible:
@@ -2458,6 +2466,15 @@ class StashOverlayWindow:
             self._draw_header(w, header_h)
 
         inset = 1.5 if cells == 24 else 2.0
+
+        if self.highlight_cell is not None:
+            hx, hy = self.highlight_cell
+            if hx is not None and hy is not None and 0 <= hx < cells and 0 <= hy < cells:
+                c.create_rectangle(
+                    hx * cell_w, oy + hy * cell_h,
+                    (hx + 1) * cell_w, oy + (hy + 1) * cell_h,
+                    fill="", outline="#FFFFFF", width=3,
+                )
 
         for est in self.estimates:
             tier = est.price_tier

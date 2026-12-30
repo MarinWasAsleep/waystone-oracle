@@ -26,6 +26,16 @@ _KINDS = {
 
 HELP_SECTIONS: tuple[tuple[str, str], ...] = (
     (
+        "Choisir plusieurs Waystones",
+        "Ctrl+clic ajoute ou retire une ligne. Glisser la souris sur la liste en "
+        "prend plusieurs d'un coup (Ctrl+glisser pour ajouter).\n"
+        "« Vérifier en ligne (N) » contrôle seulement les lignes choisies.\n"
+        "« Vérifier lentement les incertains » les contrôle toutes, les plus chères "
+        "d'abord, une toutes les 20 secondes environ. Un prix vérifié reste 6 heures.\n"
+        "« Notes à la chaîne » copie une note ; après chaque Ctrl+V dans le jeu, "
+        "la suivante est prête et sa case est entourée en blanc sur l'overlay.",
+    ),
+    (
         "Pour commencer",
         "1. Mettez les Waystones à vendre dans un onglet de stash public.\n"
         "2. Indiquez votre compte dans Paramètres, puis choisissez l'onglet en haut.\n"

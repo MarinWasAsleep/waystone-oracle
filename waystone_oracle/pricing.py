@@ -1521,16 +1521,16 @@ class WaystonePricer:
         trade_url: str,
     ) -> PriceEstimate | None:
         """The stored result of a recent live search for these exact stats."""
-        quote = self.store.get_exact_quote(bucket, max_age_sec=self.quote_ttl_sec)
+        hours = _config_float(self.config, "live_quote_valid_hours", 6.0, minimum=0.0)
+        quote = self.store.get_exact_quote(bucket, max_age_sec=hours * 3600.0)
         if quote is None or quote.n_sellers < 3:
             return None
         quick_sell, typical = quote.f3_price_c, quote.median_price_c
         if not quick_sell or not typical:
             return None
         minutes = max(0, int((self.clock() - quote.fetched_at) // 60))
-        detail = (
-            f"vérifié en ligne il y a {minutes} min ({quote.n_sellers} vendeurs)"
-        )
+        age = f"{minutes} min" if minutes < 90 else f"{round(minutes / 60)} h"
+        detail = f"vérifié en ligne il y a {age} ({quote.n_sellers} vendeurs)"
         low_c, high_c = _safe_price_range(quick_sell, typical, typical)
         explanation = _build_explanation(
             CONFIDENCE_FIABLE,
