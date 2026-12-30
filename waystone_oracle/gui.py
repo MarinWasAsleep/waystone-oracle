@@ -5202,6 +5202,14 @@ class WaystoneOracleApp:
                 pass
 
         threading.Thread(target=worker, daemon=True, name="RatesRefreshWorker").start()
+        # Check again once the cached rates have expired (30 minutes by default).
+        try:
+            minutes = max(1.0, float(self.config.get("currency_rates_ttl_minutes", 30)))
+        except (TypeError, ValueError):
+            minutes = 30.0
+        self._rates_after_id = self.root.after(
+            int(minutes * 60_000) + 10_000, self._start_rates_refresh
+        )
 
     # ------------------------------------------------------------------
     # Multi-tab management: configured tabs, per-tab buttons, auto-detect

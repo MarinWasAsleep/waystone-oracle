@@ -1012,9 +1012,25 @@ class WaystonePricer:
         if not callable(getter):
             return None
         try:
-            return getter(self._current_league(), force_refresh=force)
+            rates = getter(self._current_league(), force_refresh=force)
         except Exception:
             return None
+        self._reprice_stored_listings(rates)
+        return rates
+
+    def _reprice_stored_listings(self, rates: Any) -> None:
+        """Stored asks must follow the rate, not the day they were collected."""
+        reprice = getattr(self.store, "reprice_listings", None)
+        if not callable(reprice) or getattr(rates, "source", "") not in ("auto", "cache"):
+            return
+        key = (rates.league, rates.divine_to_chaos, rates.exalted_to_chaos)
+        if key == getattr(self, "_repriced_at", None):
+            return
+        try:
+            reprice(*key)
+        except Exception:
+            return
+        self._repriced_at = key
 
     def _manual_currency_rate(self, key: str, default: float) -> float:
         raw = self.config.get(key, default)

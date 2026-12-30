@@ -274,6 +274,10 @@ La vérification en ligne cherche les Waystones aux stats **au moins égales** a
 
 Sans vérification en ligne, le prix reste une estimation locale, souvent très loin du marché pour les objets chers : **vérifiez avant de vendre**.
 
+## Taux Divine et Exalted (1.7.1)
+
+Les taux viennent du flux public officiel de GGG des échanges de monnaie **réellement conclus** (`web.poecdn.com/api/currency-exchange/poe2`), sans compte. L'application le vérifie **toutes les 30 minutes** (`currency_rates_ttl_minutes`) ; GGG le publie **une fois par heure**, avec l'heure précédente. Les annonces déjà enregistrées en Divine ou Exalted sont reconverties au nouveau taux.
+
 ## Interface 1.6.0
 
 - **Barre principale allégée** : onglet, Analyser, Tout analyser, overlay, Paramètres et **? Aide**. Les outils d'inventaire et les IP externes sont sous « Inventaire et outils ▾ ».
@@ -283,16 +287,14 @@ Sans vérification en ligne, le prix reste une estimation locale, souvent très 
 
 ## Taux de change et devise d'affichage
 
-- Au démarrage (thread de fond ~1,5 s après le lancement) puis toutes les `currency_rates_ttl_minutes` (défaut 30 min), l'app interroge `POST /api/trade2/exchange/poe2/{league}` (sources officielles trade2 exchange) :
-  - **Divine** : moyenne du meilleur **ask** liquide (`have: ["chaos"]`, `want: ["divine"]`, stock ≥ 50, dans ±50 % de la médiane) et du meilleur **bid** liquide (`have: ["divine"]`, `want: ["chaos"]`, dans ±50 % de l'ask). Exemple de marché courant : bid 20,6c / ask 24c → **22,3c**.
-  - **Exalted** : sens `have: ["exalted"]`, `want: ["chaos"]` (combien d'Exalted pour 1 Chaos), offres saines dans ±50 % de la médiane, trades liquides à l'unité (1 chaos, stock ≥ 50), meilleur ask le plus bas, puis inverse : `exalted_to_chaos = 1 / ratio`. Exemple 1 chaos = 18 exalted → **0,0556c**.
+- Au démarrage puis toutes les 30 minutes (`currency_rates_ttl_minutes`), l'app lit le flux officiel des échanges conclus (voir « Taux Divine et Exalted »). Taux = Chaos échangés / Divines (ou Exalted) échangées. L'exchange `trade2` ne sert que de secours si le flux est muet.
 - Les taux courants sont affichés dans la barre « Taux (live) : 1 divine ≈ … · 1 exalted ≈ … » et persistés dans `cache/currency_rates.json` (réutilisé hors-ligne). Chaque jambe (Divine/Exalted) a sa propre fraîcheur et un backoff en cas d'échec (`currency_rates_retry_minutes`, défaut 7 min).
-- En cas d'échec réseau : le dernier taux réel reste utilisé jusqu'à 7 jours, puis les ratios de secours `divine_to_chaos_ratio` (22,3) et `exalted_to_chaos_ratio` (0,0556) de `config.json`. `auto_currency_rates: false` désactive l'appel réseau.
+- En cas d'échec réseau : le dernier taux réel reste utilisé jusqu'à 7 jours, puis les ratios de secours `divine_to_chaos_ratio` et `exalted_to_chaos_ratio` de `config.json`. `auto_currency_rates: false` désactive l'appel réseau.
 - `display_currency` : `auto` (devise native de l'estimation), `chaos`, `divine` ou `exalted`. Le sélecteur « Affichage prix : » enregistre immédiatement le choix ; tableau, détail, overlay, toast et liste d'inventaire sont convertis avec les taux courants. Les calculs internes et bornes restent en chaos.
 
 ## Mise à jour GitHub
 
-- Version locale : fichier `VERSION` à la racine et `waystone_oracle/__init__.__version__` (actuellement **1.7.0**). Les deux doivent être incrémentés ensemble.
+- Version locale : fichier `VERSION` à la racine et `waystone_oracle/__init__.__version__` (actuellement **1.7.1**). Les deux doivent être incrémentés ensemble.
 - Bouton **`↻ MAJ`** dans la barre principale ; vérification automatique au démarrage si `check_updates_on_startup` est vrai (défaut), ~4 s après le lancement.
 - Dépôt configurable via `update_repo` (défaut `MarinWasAsleep/waystone-oracle`, format `owner/name` validé).
 - Vérification : lecture de `https://raw.githubusercontent.com/<repo>/main/VERSION` et comparaison numérique avec la version locale.

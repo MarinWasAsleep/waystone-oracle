@@ -1033,6 +1033,26 @@ class MarketStore:
             "by_confidence": by_confidence,
         }
 
+    def reprice_listings(
+        self, league: str, divine_to_chaos: float, exalted_to_chaos: float
+    ) -> int:
+        """Re-convert stored Divine/Exalted asks at the current rates."""
+        changed = 0
+        with self._lock:
+            for currency, rate in (
+                ("divine", _positive_rate(divine_to_chaos)),
+                ("exalted", _positive_rate(exalted_to_chaos)),
+            ):
+                if rate is None:
+                    continue
+                changed += self._conn.execute(
+                    "UPDATE listings SET price_c = raw_price * ? "
+                    "WHERE league = ? AND lower(raw_currency) = ?",
+                    (rate, league, currency),
+                ).rowcount
+            self._conn.commit()
+        return changed
+
     def get_model_samples(
         self, league: str, corrupted: bool, rev0: bool, max_age_sec: float
     ) -> list[Sample]:

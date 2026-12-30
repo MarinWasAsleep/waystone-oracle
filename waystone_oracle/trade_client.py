@@ -42,6 +42,43 @@ from waystone_oracle.rate_limiter import EgressPool, TradeRateLimiter, build_egr
 
 TRADE2_BASE = "https://www.pathofexile.com"
 TRADE2_API_BASE = f"{TRADE2_BASE}/api/trade2"
+# GGG's documented public feed of completed in-game currency trades, one file
+# per hour. No account and no trade2 rate limit.
+CURRENCY_FEED_URL = "https://web.poecdn.com/api/currency-exchange/poe2"
+_CURRENCY_IDS = {
+    "chaos": "Metadata/Items/Currency/CurrencyRerollRare",
+    "divine": "Metadata/Items/Currency/CurrencyModValues",
+    "exalted": "Metadata/Items/Currency/CurrencyAddModToRare",
+}
+# Fewer Chaos than this traded in an hour is not a market.
+FEED_MIN_CHAOS_VOLUME = 100.0
+
+
+def parse_feed_rates(data: Any, league: str) -> dict[str, float]:
+    """Chaos value of 1 Divine / 1 Exalted: Chaos traded over currency traded."""
+    markets = data.get("markets") if isinstance(data, dict) else None
+    if not isinstance(markets, list):
+        return {}
+    chaos = _CURRENCY_IDS["chaos"]
+    rates: dict[str, float] = {}
+    for market in markets:
+        if not isinstance(market, dict) or market.get("league") != league:
+            continue
+        volume = market.get("volume_traded")
+        if not isinstance(volume, dict) or chaos not in volume:
+            continue
+        for name in ("divine", "exalted"):
+            other = _CURRENCY_IDS[name]
+            if set(volume) != {chaos, other}:
+                continue
+            try:
+                chaos_volume = float(volume[chaos])
+                other_volume = float(volume[other])
+            except (TypeError, ValueError):
+                continue
+            if chaos_volume >= FEED_MIN_CHAOS_VOLUME and other_volume > 0:
+                rates[name] = chaos_volume / other_volume
+    return rates
 
 # Network / pool handling constants
 ROUTE_FAILURE_COOLDOWN_SECONDS = 300.0
@@ -271,6 +308,8 @@ class Trade2Client:
         self._rates: CurrencyRates | None = None
         self._rates_by_league: dict[str, CurrencyRates] = {}
         self._rates_backoff_until: dict[tuple[str, str], float] = {}
+        # The trade2 exchange is only a spare for the feed; a 401/403 rests it alone.
+        self._exchange_refused_until = 0.0
         self._metadata_lock = threading.Lock()
         self._metadata_fetch_lock = threading.Lock()
         self.metadata: Trade2Metadata | None = None
@@ -1024,6 +1063,31 @@ class Trade2Client:
             raise Trade2ApiError("Taux exalted/chaos invalide.")
         return 1.0 / best_ex_per_chaos
 
+    def _fetch_feed_rates(self, league: str) -> dict[str, float]:
+        """Rates of the last published hour, or {} when the feed has none."""
+        hour = int(time.time()) // 3600 * 3600
+        headers = {
+            "User-Agent": self.user_agent,
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+        }
+        for back in (1, 2):
+            try:
+                status, _headers, raw = self._http_transport(
+                    "GET", f"{CURRENCY_FEED_URL}/{hour - back * 3600}", headers, None
+                )
+                if status != 200:
+                    continue
+                if raw[:2] == b"\x1f\x8b":
+                    raw = gzip.decompress(raw)
+                rates = parse_feed_rates(json.loads(raw.decode("utf-8")), league)
+            except Exception as exc:
+                self._log_api(f"currency feed failed: {type(exc).__name__}")
+                continue
+            if rates:
+                return rates
+        return {}
+
     def _legs_to_fetch_locked(
         self,
         league: str,
@@ -1176,10 +1240,14 @@ class Trade2Client:
             exa = baseline_exa
             successes: set[str] = set()
             failures: set[str] = set()
-            auth_failures: set[str] = set()
+            feed = self._fetch_feed_rates(league)
             for leg in legs:
                 try:
-                    if leg == "divine":
+                    if leg in feed:
+                        new_val = feed[leg]
+                    elif time.time() < self._exchange_refused_until:
+                        raise Trade2ApiError("Taux indisponible (exchange refusé).")
+                    elif leg == "divine":
                         new_val = float(self._fetch_divine_chaos_rate(league))
                     else:
                         new_val = float(self._fetch_exalted_chaos_rate(league))
@@ -1188,7 +1256,9 @@ class Trade2Client:
                 except Exception as exc:
                     failures.add(leg)
                     if str(exc).startswith(("Erreur HTTP 401 ", "Erreur HTTP 403 ")):
-                        auth_failures.add(leg)
+                        self._exchange_refused_until = (
+                            time.time() + RATES_AUTH_BACKOFF_SECONDS
+                        )
                     continue
                 successes.add(leg)
                 if leg == "divine":
@@ -1204,11 +1274,7 @@ class Trade2Client:
                 for leg in successes:
                     self._rates_backoff_until.pop((league, leg), None)
                 for leg in failures:
-                    self._rates_backoff_until[(league, leg)] = now_after + (
-                        max(backoff, RATES_AUTH_BACKOFF_SECONDS)
-                        if leg in auth_failures
-                        else backoff
-                    )
+                    self._rates_backoff_until[(league, leg)] = now_after + backoff
 
             if successes:
                 source = "auto"
