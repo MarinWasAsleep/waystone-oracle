@@ -98,6 +98,21 @@ Le **kNN local** (comparables SQLite) et l'**estimation live** filtrent eux auss
 
 L'URL du contexte « Recherche site » dans l'interface et le bouton **« Ouvrir sur trade2 ↗ »** sont construits à partir de ce même bucket, donc strictement identiques à la requête utilisée pour l'estimation live. Le bouton **« Vérifier ce waystone en live »** relance une requête fraîche sur ce bucket.
 
+### Modèle de proximité (1.5.0)
+
+Dès que la base locale contient au moins **400 annonces** comparables (`model_min_listings`) de moins de **72 h** (`model_max_age_hours`), le prix vient des **8 vendeurs aux stats les plus proches**, qu'ils soient un peu meilleurs ou un peu moins bons (médiane pondérée par la distance, un vote par vendeur). La fourchette et la confiance découlent de l'écart à ces voisins et de leur désaccord. En dessous de ce volume, ou sans voisin proche, l'ancienne logique décrite ci-dessous s'applique. En vérification live, un modèle « Fiable » prime sur le prix de la recherche site, qui reste affiché pour comparaison. `comparables_model_enabled: false` désactive le modèle.
+
+Mesure sur 2 425 annonces cachées à tour de rôle (les prix **demandés**, pas des ventes) :
+
+| | Sans modèle | Avec modèle |
+|---|---|---|
+| Erreur médiane | ×1,33 | ×1,00 |
+| Prix à ±25 % | 46 % | 75 % |
+| Bon palier de couleur | 78 % | 93 % |
+| « Fiable » à ±25 % | 69 % | 84 % |
+
+Ces chiffres valent pour les données d'un instant donné (T15/T16 corrompues) ; pour les vôtres : `python -m waystone_oracle.backtest`.
+
 ### Modèle local et bornes monotones
 
 - SQLite (`cache/market.db`, tables `floor_quotes`, `listings`, `price_calibration`) stocke les planchers de requêtes et les annonces Instant Buyout.
@@ -260,7 +275,7 @@ Exemple de configuration :
 
 ## Mise à jour GitHub
 
-- Version locale : fichier `VERSION` à la racine et `waystone_oracle/__init__.__version__` (actuellement **1.4.0**). Les deux doivent être incrémentés ensemble.
+- Version locale : fichier `VERSION` à la racine et `waystone_oracle/__init__.__version__` (actuellement **1.5.0**). Les deux doivent être incrémentés ensemble.
 - Bouton **`↻ MAJ`** dans la barre principale ; vérification automatique au démarrage si `check_updates_on_startup` est vrai (défaut), ~4 s après le lancement.
 - Dépôt configurable via `update_repo` (défaut `MarinWasAsleep/waystone-oracle`, format `owner/name` validé).
 - Vérification : lecture de `https://raw.githubusercontent.com/<repo>/main/VERSION` et comparaison numérique avec la version locale.

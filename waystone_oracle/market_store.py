@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from waystone_oracle.comparables_model import Sample
 from waystone_oracle.models import (
     CONFIDENCE_A_CONFIRMER,
     CONFIDENCE_FIABLE,
@@ -1031,6 +1032,37 @@ class MarketStore:
             "median_abs_pct_error": float(median),
             "by_confidence": by_confidence,
         }
+
+    def get_model_samples(
+        self, league: str, corrupted: bool, rev0: bool, max_age_sec: float
+    ) -> list[Sample]:
+        """Every priced listing of the partition, for the comparables model."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM listings WHERE league = ? AND corrupted = ? "
+                "AND rev0 = ? AND fetched_at >= ? AND price_c > 0",
+                (league, int(corrupted), int(rev0), self.clock() - max_age_sec),
+            ).fetchall()
+        samples: list[Sample] = []
+        for r in rows:
+            price = _finite_real(r["price_c"])
+            fetched_at = _finite_real(r["fetched_at"])
+            if price is None or price <= 0 or fetched_at is None:
+                continue
+            samples.append(
+                Sample(
+                    seller=str(r["seller"]),
+                    price=price,
+                    tier=int(r["tier"]),
+                    stats=(r["s1"], r["s2"], r["s3"], r["s4"], r["s5"]),
+                    fetched_at=fetched_at,
+                    payload=r,
+                )
+            )
+        return samples
+
+    def listing_from_sample(self, sample: Sample) -> ComparableListing:
+        return _listing_from_row(sample.payload)
 
     def get_near_comparable_listings(
         self,

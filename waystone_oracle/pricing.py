@@ -39,6 +39,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from typing import Any, Callable
 
+from dataclasses import replace
+from waystone_oracle import comparables_model
 from waystone_oracle.market_store import (
     FloorQuoteRow,
     MarketStore,
@@ -1397,6 +1399,96 @@ class WaystonePricer:
             return False
         return True
 
+    @property
+    def model_max_age_sec(self) -> float:
+        return (
+            _config_float(
+                self.config,
+                "model_max_age_hours",
+                comparables_model.MAX_AGE_HOURS,
+                minimum=0.0,
+            )
+            * 3600.0
+        )
+
+    def _model_result(
+        self, item: WaystoneItem, league: str
+    ) -> comparables_model.ModelResult | None:
+        getter = getattr(self.store, "get_model_samples", None)
+        if not callable(getter) or not self.config.get("comparables_model_enabled", True):
+            return None
+        samples = getter(
+            league, item.corrupted, item.revives_zero, self.model_max_age_sec
+        )
+        return comparables_model.estimate(
+            item.tier,
+            item.stats.as_tuple(),
+            samples,
+            self.clock(),
+            min_listings=int(
+                _config_float(
+                    self.config,
+                    "model_min_listings",
+                    comparables_model.MIN_LISTINGS,
+                    minimum=3.0,
+                )
+            ),
+        )
+
+    def _estimate_from_model(
+        self,
+        item: WaystoneItem,
+        model: comparables_model.ModelResult,
+        bounds: MonotonicBounds,
+        bucket: BucketKey,
+        trade_url: str,
+    ) -> PriceEstimate:
+        confidence = {
+            comparables_model.SURE: CONFIDENCE_FIABLE,
+            comparables_model.FAIR: CONFIDENCE_A_CONFIRMER,
+            comparables_model.WEAK: CONFIDENCE_PEU_FIABLE,
+        }[model.level]
+        age = (
+            f"{model.age_hours:.0f} h"
+            if model.age_hours >= 1.0
+            else "moins d'une heure"
+        )
+        count = len(model.neighbours)
+        detail = (
+            f"{count} vendeurs aux stats les plus proches "
+            f"(écart {model.distance:.2f}), annonces vues il y a {age}"
+        )
+        explanation = _build_explanation(
+            confidence,
+            detail,
+            _price_line_text(model.price, model.quick_sell, model.low, model.high),
+            "Comparables : modèle de proximité sur les annonces locales",
+            item,
+            self.thresholds,
+        )
+        return PriceEstimate(
+            item=item,
+            price_tier=self._best_effort_tier(model.price),
+            currency="chaos",
+            quick_sell=model.quick_sell,
+            market_price=model.price,
+            distinct_sellers=count,
+            comparables=[self.store.listing_from_sample(n) for n in model.neighbours],
+            bucket_key=bucket,
+            trade_url=trade_url,
+            reason=f"{confidence} — {detail}",
+            from_cache=True,
+            is_forced_gold_peak=is_obvious_big_peak(item, self.thresholds),
+            unverified=model.level != comparables_model.SURE,
+            lower_bound_c=bounds.lower_c,
+            upper_bound_c=bounds.upper_c,
+            price_bound="",
+            confidence_level=confidence,
+            price_range_low_c=model.low,
+            price_range_high_c=model.high,
+            explanation=explanation,
+        )
+
     def _build_best_effort_estimate(
         self,
         item: WaystoneItem,
@@ -1798,6 +1890,11 @@ class WaystonePricer:
             listing_ttl_sec=self.listing_ttl_sec,
             min_sellers=self.min_sellers,
         )
+
+        model = self._model_result(item, lg)
+        if model is not None:
+            est = self._estimate_from_model(item, model, bounds, site_key, trade_url)
+            return est, model.level != comparables_model.SURE
 
         comp_est, weak_info = self._estimate_from_comparables(
             item, bounds, site_key, trade_url, league=lg
@@ -2376,7 +2473,11 @@ class WaystonePricer:
             setattr(est, "live_route_id", route_id)
         except Exception:
             pass
-        if local_before is not None and self._should_log_calibration(est):
+        if (
+            local_before is not None
+            and local_before.price_bound not in ("lower", "upper")
+            and self._should_log_calibration(est)
+        ):
             try:
                 self._log_calibration_safe(
                     lg,
@@ -2466,6 +2567,64 @@ class WaystonePricer:
         return nullcontext()
 
     def _estimate_from_live_listings(
+        self,
+        item: WaystoneItem,
+        listings: list[ComparableListing],
+        bucket: BucketKey,
+        trade_url: str = "",
+        route_id: str | None = None,
+        direct_fallback: bool = False,
+        total_matches: int | None = None,
+    ) -> PriceEstimate:
+        """Live estimate, corrected by the model when the model is sure.
+
+        The site search only returns Waystones at least as good on every stat,
+        so its price leans high. The freshly fetched listings already feed the
+        model; the site figure stays visible for comparison.
+        """
+        est = self._estimate_from_site_listings(
+            item,
+            listings,
+            bucket,
+            trade_url,
+            route_id=route_id,
+            direct_fallback=direct_fallback,
+            total_matches=total_matches,
+        )
+        if item.tier <= 14:
+            return est
+        model = self._model_result(item, bucket.league or self._current_league())
+        if model is None or model.level != comparables_model.SURE:
+            return est
+        site_price = est.market_price
+        note = (
+            f"Recherche site (stats au moins égales) : {_fmt_c(site_price)}c"
+            if site_price is not None
+            else "Recherche site sans prix exploitable"
+        )
+        explanation = _build_explanation(
+            CONFIDENCE_FIABLE,
+            f"{len(model.neighbours)} vendeurs aux stats les plus proches",
+            _price_line_text(model.price, model.quick_sell, model.low, model.high),
+            note,
+            item,
+            self.thresholds,
+        )
+        return replace(
+            est,
+            price_tier=self._best_effort_tier(model.price),
+            quick_sell=model.quick_sell,
+            market_price=model.price,
+            price_bound="",
+            unverified=False,
+            confidence_level=CONFIDENCE_FIABLE,
+            price_range_low_c=model.low,
+            price_range_high_c=model.high,
+            explanation=explanation,
+            reason=f"{CONFIDENCE_FIABLE} — {note}",
+        )
+
+    def _estimate_from_site_listings(
         self,
         item: WaystoneItem,
         listings: list[ComparableListing],
@@ -2875,7 +3034,11 @@ class WaystonePricer:
             setattr(est, "live_route_id", route_id)
         except Exception:
             pass
-        if local_before is not None and self._should_log_calibration(est):
+        if (
+            local_before is not None
+            and local_before.price_bound not in ("lower", "upper")
+            and self._should_log_calibration(est)
+        ):
             try:
                 self._log_calibration_safe(
                     lg,
@@ -3317,7 +3480,11 @@ class WaystonePricer:
         """
         self.ensure_currency_rates()
         lg = self._current_league()
-        self.store.prune_expired(self.quote_ttl_sec, self.listing_ttl_sec)
+        # Keep older listings for the model; bounds still apply their own TTL.
+        self.store.prune_expired(
+            self.quote_ttl_sec,
+            max(self.listing_ttl_sec, self.model_max_age_sec),
+        )
 
         if max_searches is None:
             search_cap = int(self.config.get("max_auto_searches_per_scan", 12))
