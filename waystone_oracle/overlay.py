@@ -1002,8 +1002,22 @@ class _X11ShapeBackend:
             x11.XOpenDisplay.restype = ctypes.c_void_p
             x11.XFlush.argtypes = [ctypes.c_void_p]
             x11.XFlush.restype = ctypes.c_int
+            x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            x11.XSync.restype = ctypes.c_int
             x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
             x11.XCloseDisplay.restype = ctypes.c_int
+            # Used to climb from Tk's inner window to its mapped toplevel wrapper.
+            x11.XQueryTree.argtypes = [
+                ctypes.c_void_p,                  # Display*
+                ctypes.c_ulong,                   # Window
+                ctypes.POINTER(ctypes.c_ulong),   # Window* root_return
+                ctypes.POINTER(ctypes.c_ulong),   # Window* parent_return
+                ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),  # Window** children
+                ctypes.POINTER(ctypes.c_uint),    # unsigned int* nchildren
+            ]
+            x11.XQueryTree.restype = ctypes.c_int
+            x11.XFree.argtypes = [ctypes.c_void_p]
+            x11.XFree.restype = ctypes.c_int
             xext.XShapeCombineRectangles.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_ulong,
@@ -1030,6 +1044,106 @@ class _X11ShapeBackend:
             return bool(self._ensure_display())
         except Exception:
             return False
+
+    def toplevel_window_id(self, window_id: int) -> int:
+        """Return the X11 toplevel ancestor (Tk wrapper) of ``window_id``.
+
+        On X11, Tk creates an inner window (returned by ``winfo_id``) inside a
+        toplevel wrapper that is a direct child of the root window. The wrapper
+        is the window actually mapped on screen and the one that must receive
+        the SHAPE mask; otherwise its opaque black background remains visible.
+        """
+        try:
+            xid = int(window_id)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if xid <= 0:
+            return xid
+        try:
+            with self._lock:
+                display = self._ensure_display()
+                if not display:
+                    return xid
+                x11 = self._x11
+                if x11 is None:
+                    return xid
+                query_tree = getattr(x11, "XQueryTree", None)
+                if query_tree is None:
+                    return xid
+                free_fn = getattr(x11, "XFree", None)
+                current = xid
+                visited: set[int] = {xid}
+                for _ in range(64):
+                    root = ctypes.c_ulong(0)
+                    parent = ctypes.c_ulong(0)
+                    children = ctypes.POINTER(ctypes.c_ulong)()
+                    nchildren = ctypes.c_uint(0)
+                    try:
+                        ok = query_tree(
+                            display,
+                            ctypes.c_ulong(current),
+                            ctypes.byref(root),
+                            ctypes.byref(parent),
+                            ctypes.byref(children),
+                            ctypes.byref(nchildren),
+                        )
+                    except Exception:
+                        return xid
+                    try:
+                        if children:
+                            if free_fn is not None:
+                                try:
+                                    free_fn(children)
+                                except Exception:
+                                    pass
+                    finally:
+                        # Drop our reference; XFree releases the Xlib allocation.
+                        children = ctypes.POINTER(ctypes.c_ulong)()
+                    if not ok:
+                        return xid
+                    try:
+                        parent_xid = int(parent.value)
+                        root_xid = int(root.value)
+                    except Exception:
+                        return xid
+                    if parent_xid == 0 or parent_xid == root_xid:
+                        return current if current > 0 else xid
+                    if parent_xid == current or parent_xid in visited:
+                        return xid
+                    visited.add(parent_xid)
+                    current = parent_xid
+                return xid
+        except Exception:
+            return xid
+
+    def window_targets(self, window_id: int) -> list[int]:
+        """Unique X11 windows to shape: mapped toplevel wrapper, then inner window."""
+        try:
+            xid = int(window_id)
+        except (TypeError, ValueError, OverflowError):
+            return []
+        if xid <= 0:
+            return []
+        try:
+            top = int(self.toplevel_window_id(xid))
+        except Exception:
+            top = xid
+        if top <= 0:
+            top = xid
+        targets = [top]
+        if xid != top:
+            targets.append(xid)
+        return targets
+
+    @staticmethod
+    def _sync_display(x11: Any, display: Any) -> None:
+        sync = getattr(x11, "XSync", None)
+        if sync is None:
+            return
+        try:
+            sync(display, False)
+        except Exception:
+            pass
 
     def set_bounding_shape(self, window_id: int, rects: Any) -> bool:
         try:
@@ -1072,6 +1186,7 @@ class _X11ShapeBackend:
                     UNSORTED,
                 )
                 self._x11.XFlush(display)
+                self._sync_display(self._x11, display)
                 return True
         except Exception:
             return False
@@ -1097,6 +1212,7 @@ class _X11ShapeBackend:
                     UNSORTED,
                 )
                 self._x11.XFlush(display)
+                self._sync_display(self._x11, display)
                 return True
         except Exception:
             return False
@@ -1335,8 +1451,50 @@ def _resolve_canvas_shape_size(window: Any, canvas: Any) -> tuple[int, int]:
     return max(0, width), max(0, height)
 
 
+def _resolve_linux_x11_targets(backend: Any, xid: int) -> list[int]:
+    """Resolve unique X11 shape targets (toplevel wrapper + inner Tk window)."""
+    targets: list[int] = []
+    try:
+        resolver = getattr(backend, "window_targets", None)
+        raw_targets = resolver(xid) if callable(resolver) else [xid]
+    except Exception:
+        raw_targets = [xid]
+    try:
+        for raw in raw_targets or ():
+            try:
+                value = int(raw)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if value > 0 and value not in targets:
+                targets.append(value)
+    except Exception:
+        targets = []
+    if not targets and xid > 0:
+        targets = [xid]
+    return targets
+
+
+def _apply_linux_alpha_fallback(window: Any) -> None:
+    """Translucent fallback when X11 SHAPE is unavailable/fails.
+
+    Without a bounding shape the Tk canvas key color (near-black) would cover
+    the game as an opaque full-screen rectangle. A global alpha keeps overlays
+    usable (click-through may be degraded) instead of blocking the screen.
+    Only used on Linux click-through overlays, never on the toast/calibrator.
+    """
+    try:
+        window.attributes("-alpha", 0.35)
+    except Exception:
+        pass
+
+
 def _apply_linux_canvas_shape(window: Any, canvas: Any) -> bool:
-    """Apply X11 bounding + empty input shapes to match the drawn items."""
+    """Apply X11 bounding + empty input shapes to match the drawn items.
+
+    Tk on X11 nests the window returned by ``winfo_id`` inside a mapped
+    toplevel wrapper. The SHAPE mask must be applied to both, otherwise the
+    wrapper keeps its opaque black background and intercepts clicks.
+    """
     if not IS_LINUX:
         return False
     if window is None or canvas is None:
@@ -1348,6 +1506,7 @@ def _apply_linux_canvas_shape(window: Any, canvas: Any) -> bool:
     try:
         backend = _load_x11_shape_backend()
         if backend is None:
+            _apply_linux_alpha_fallback(window)
             return False
         xid = int(window.winfo_id())
         if xid <= 0:
@@ -1356,14 +1515,22 @@ def _apply_linux_canvas_shape(window: Any, canvas: Any) -> bool:
         rects = _canvas_shape_rectangles(canvas, width, height)
     except Exception:
         return False
-    try:
-        backend.set_bounding_shape(xid, rects)
-    except Exception:
-        pass
-    try:
-        backend.set_empty_input_shape(xid)
-    except Exception:
-        pass
+    targets = _resolve_linux_x11_targets(backend, xid)
+    if not targets:
+        return False
+    bounding_ok = False
+    for target in targets:
+        try:
+            if backend.set_bounding_shape(target, rects):
+                bounding_ok = True
+        except Exception:
+            pass
+        try:
+            backend.set_empty_input_shape(target)
+        except Exception:
+            pass
+    if not bounding_ok:
+        _apply_linux_alpha_fallback(window)
     return True
 
 
@@ -1402,11 +1569,16 @@ def apply_click_through(window: tk.Toplevel) -> None:
     try:
         backend = _load_x11_shape_backend()
         if backend is None:
+            _apply_linux_alpha_fallback(window)
             return
         xid = int(window.winfo_id())
         if xid <= 0:
             return
-        backend.set_empty_input_shape(xid)
+        for target in _resolve_linux_x11_targets(backend, xid):
+            try:
+                backend.set_empty_input_shape(target)
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -2102,10 +2274,18 @@ class StashOverlayWindow:
         self.visible = True
         if self.win is not None:
             self.win.deiconify()
+            try:
+                self.win.update_idletasks()
+            except Exception:
+                pass
             self._apply_geometry(force=True)
             apply_click_through(self.win)
             self._cancel_scheduled_redraw()
             self._redraw_now()
+            if IS_LINUX and self.canvas is not None:
+                # The toplevel wrapper is mapped now: reapply to its real XID.
+                apply_click_through(self.win)
+                _apply_linux_canvas_shape(self.win, self.canvas)
             self._cancel_monitor_poll()
             self._schedule_monitor_poll()
 
@@ -4047,12 +4227,17 @@ class InventoryOverlayWindow:
         if self.win is not None:
             try:
                 self.win.deiconify()
+                self.win.update_idletasks()
             except Exception:
                 pass
             self._apply_geometry()
             apply_click_through(self.win)
             self._cancel_scheduled_redraw()
             self._redraw_now()
+            if IS_LINUX and self.canvas is not None:
+                # The toplevel wrapper is mapped now: reapply to its real XID.
+                apply_click_through(self.win)
+                _apply_linux_canvas_shape(self.win, self.canvas)
         self._schedule_idle_hide()
 
     def hide(self) -> None:
