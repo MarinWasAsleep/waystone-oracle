@@ -279,7 +279,7 @@ def test_normalize_config_validates_invalid_values_and_keeps_unknown_keys() -> N
     assert cfg["user_agent"] == DEFAULT_CONFIG["user_agent"]
     assert cfg["egress_routes"] == []
     assert cfg["stash"]["grid_type"] == "24x24"
-    assert cfg["stash"]["x"] == 16
+    assert cfg["stash"]["x"] == -3  # monitor left of the primary one
     assert cfg["stash"]["y"] == 160
     assert cfg["stash"]["width"] == DEFAULT_CONFIG["stash"]["width"]
     assert cfg["stash"]["height"] == 500
@@ -2444,7 +2444,7 @@ def test_config_inventory_overlay_defaults_merge_and_validation() -> None:
     }
     normalized = normalize_config(raw)
     inv = normalized["inventory_overlay"]
-    assert inv["x"] == 0
+    assert inv["x"] == -5  # monitor left of the primary one
     assert inv["y"] == 0
     assert inv["width"] == 0
     assert inv["height"] == 0

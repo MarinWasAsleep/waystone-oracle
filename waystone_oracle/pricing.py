@@ -59,6 +59,9 @@ from waystone_oracle.models import (
 )
 from waystone_oracle.trade_client import Trade2ApiError
 
+# Last real exchange rate stays preferable to the manual default this long.
+RATES_MAX_STALE_SECONDS = 7 * 86400.0
+
 STAT_KEYS = (
     "monster_effectiveness",
     "item_rarity",
@@ -525,6 +528,7 @@ def _weighted_price_center(
             quick_sell = float(sorted_prices[2])
         else:
             quick_sell = float(weighted_quantile(prices, clean_weights, 0.25))
+    quick_sell = min(quick_sell, center)
     return max(1e-6, center), max(1e-6, quick_sell), float(dispersion), bool(extreme)
 
 
@@ -1007,6 +1011,9 @@ class WaystonePricer:
                 # Fakes without any timestamp keep their values unless stale.
                 return manual if stale_flag else value
             if now - ts > ttl:
+                # A real market rate a few days old beats a hand-written default.
+                if source in ("auto", "cache") and now - ts <= RATES_MAX_STALE_SECONDS:
+                    return value
                 return manual
             return value
 
@@ -1338,6 +1345,7 @@ class WaystonePricer:
         else:
             quick_sell = float(weighted_quantile(prices, weights, 0.25))
         nearest = min(float(d) for _p, d, _l in entries)
+        quick_sell = min(quick_sell, median_c)
         return max(1e-6, median_c), max(1e-6, quick_sell), nearest
 
     def _has_far_cheap_conflict(
@@ -2064,7 +2072,11 @@ class WaystonePricer:
         if bounds.inconsistent:
             basis += " — bornes locales incohérentes"
         price = max(1e-6, float(price))
-        tier = self._best_effort_tier(price)
+        tier_price = price
+        if price_bound == "lower" and L is not None and math.isfinite(float(L)):
+            # The age margin must not turn a proven ">= 1c" floor into GRAY "< 1c".
+            tier_price = max(price, float(L))
+        tier = self._best_effort_tier(tier_price)
         explanation = _build_explanation(
             confidence,
             f"aucune annonce exploitable ({basis})",

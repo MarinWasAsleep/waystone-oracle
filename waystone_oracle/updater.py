@@ -278,6 +278,7 @@ def _is_whitelisted_path(rel_path: str) -> bool:
 def _prepare_archive_entries(
     archive_bytes: bytes,
     expected_version: str | None,
+    modes: dict[str, int] | None = None,
 ) -> tuple[dict[str, bytes], str]:
     """Valide complètement l'archive et retourne (fichiers whitelist, version)."""
     if not isinstance(archive_bytes, (bytes, bytearray)) or not archive_bytes:
@@ -350,6 +351,8 @@ def _prepare_archive_entries(
                     f"Impossible de lire l'entrée {info.filename!r} : {exc}"
                 ) from exc
             selected[rel_path] = data
+            if modes is not None:
+                modes[rel_path] = (info.external_attr >> 16) & 0o777
 
     missing = [p for p in _REQUIRED_ARCHIVE_FILES if p not in selected]
     if missing:
@@ -376,6 +379,38 @@ def _prepare_archive_entries(
     return selected, version_text
 
 
+_BACKUP_NAME_RE = re.compile(r"^\d{8}T\d{12}Z_v")
+_KEPT_BACKUPS = 3
+
+
+def _target_mode(rel_path: str, target: Path, archive_mode: int) -> int:
+    """Permissions POSIX du fichier installé (``mkstemp`` crée en 0600)."""
+    try:
+        existing = stat.S_IMODE(target.stat().st_mode)
+    except OSError:
+        existing = 0
+    mode = existing | (archive_mode or 0o644)
+    if rel_path.endswith(".sh"):
+        mode |= 0o755
+    return mode
+
+
+def _prune_backups(backup_parent: Path) -> None:
+    """Ne conserve que les dernières sauvegardes créées par l'updater."""
+    try:
+        backups = sorted(
+            entry
+            for entry in backup_parent.iterdir()
+            if _BACKUP_NAME_RE.match(entry.name)
+            and entry.is_dir()
+            and not entry.is_symlink()
+        )
+    except OSError:
+        return
+    for old in backups[:-_KEPT_BACKUPS]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
 def apply_update_archive(
     archive_bytes: bytes,
     app_dir: Path | str,
@@ -383,9 +418,10 @@ def apply_update_archive(
     expected_version: str | None = None,
 ) -> UpdateResult:
     """Installe une archive de mise à jour dans ``app_dir`` (hors ligne)."""
+    modes: dict[str, int] = {}
     try:
         selected, version_text = _prepare_archive_entries(
-            archive_bytes, expected_version
+            archive_bytes, expected_version, modes
         )
     except ValueError as exc:
         return UpdateResult(applied=False, message=str(exc))
@@ -458,6 +494,11 @@ def apply_update_archive(
             try:
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(selected[rel_path])
+                if os.name != "nt":
+                    os.chmod(
+                        tmp_name,
+                        _target_mode(rel_path, target, modes.get(rel_path, 0)),
+                    )
                 os.replace(tmp_name, target)
             except Exception:
                 try:
@@ -489,6 +530,9 @@ def apply_update_archive(
             "Les fichiers existants ont été restaurés.",
             backup_dir=str(backup_root) if backup_root is not None else None,
         )
+
+    if backup_root is not None:
+        _prune_backups(backup_root.parent)
 
     return UpdateResult(
         applied=True,

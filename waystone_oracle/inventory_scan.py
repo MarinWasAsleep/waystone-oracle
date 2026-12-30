@@ -554,6 +554,30 @@ def send_ctrl_alt_c() -> bool:
         return False
 
 
+def modifiers_or_buttons_held() -> bool:
+    """True while the user physically holds Ctrl/Alt/Shift or a mouse button.
+
+    Injecting then would release keys under the player's fingers (Ctrl+click
+    item moves) or turn a click into a modified click.
+    """
+    if not IS_WINDOWS:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        # LBUTTON, RBUTTON, MBUTTON, SHIFT, CONTROL, MENU
+        return any(
+            user32.GetAsyncKeyState(vk) & 0x8000
+            for vk in (0x01, 0x02, 0x04, 0x10, VK_CONTROL, VK_MENU)
+        )
+    except Exception:
+        return False
+
+
+# Extra quiet time after a timed-out copy before another slot is copied, so a
+# late clipboard write cannot be attributed to the wrong cell.
+LATE_COPY_GUARD_SEC = 0.25
+
+
 # ---------------------------------------------------------------------------
 # Controller
 # ---------------------------------------------------------------------------
@@ -610,7 +634,19 @@ class InventoryHoverScanner:
         copy_timeout_sec: float = DEFAULT_COPY_TIMEOUT_SEC,
         idle_retry_sec: float = DEFAULT_IDLE_RETRY_SEC,
         max_res_brick_max: int = -6,
+        input_busy: Callable[[], bool] | None = None,
     ) -> None:
+        if input_busy is None:
+            # Only poll the real keyboard when we really inject into it.
+            input_busy = (
+                modifiers_or_buttons_held
+                if send_copy is send_ctrl_alt_c
+                else (lambda: False)
+            )
+        self._input_busy = input_busy
+        self._retry_used = False
+        self._copy_confirmed = False
+        self._late_guard: tuple[float, int, tuple[int, int]] | None = None
         self._clock = clock
         self._cursor_provider = cursor_provider
         self._foreground_checker = (
@@ -703,6 +739,9 @@ class InventoryHoverScanner:
         self._grid_region = None
         self._visited_cells.clear()
         self._timeout_streak = 0
+        self._retry_used = False
+        self._copy_confirmed = False
+        self._late_guard = None
         if soft:
             self._last_attempt_at = float("-inf")
             self._outbox.clear()
@@ -820,6 +859,21 @@ class InventoryHoverScanner:
             except Exception:
                 self._note_error()
 
+    def _may_send(self, target: tuple[int, int], now: float) -> bool:
+        """False while the user holds keys/buttons or a late copy may still land."""
+        try:
+            if self._input_busy():
+                return False
+        except Exception:
+            self._note_error()
+        if self._late_guard is not None:
+            until, seq, pos = self._late_guard
+            if now >= until or self._read_sequence() != seq:
+                self._late_guard = None
+            elif (int(target[0]), int(target[1])) != pos:
+                return False
+        return True
+
     def _send_attempt(
         self,
         pos: tuple[int, int],
@@ -869,7 +923,18 @@ class InventoryHoverScanner:
         if now - pending.sent_at + 1e-9 >= self.copy_timeout_sec:
             self._pending = None
             self.stats.timeouts += 1
-            self._timeout_streak += 1
+            self._late_guard = (
+                now + LATE_COPY_GUARD_SEC,
+                pending.seq_before,
+                pending.pos,
+            )
+            # One retry per cell entry: an empty slot never answers. Once a copy
+            # has worked, silence means "empty", not "copying is broken".
+            if self._retry_used:
+                return
+            self._retry_used = True
+            if not self._copy_confirmed:
+                self._timeout_streak += 1
             # Idle retry: ~idle_retry_sec after the attempt that timed out.
             if pending.grid:
                 # In grid mode only retry cells that have never been captured.
@@ -897,6 +962,7 @@ class InventoryHoverScanner:
             return
         # Any returned non-empty clipboard content proves copying works again.
         self._timeout_streak = 0
+        self._copy_confirmed = True
         item = self._parse(text)
         if item is None:
             # "Nothing to copy", currency, other items: ignore silently.
@@ -1003,6 +1069,7 @@ class InventoryHoverScanner:
             if dist > self.move_threshold_px:
                 self._last_pos = pos
                 self._desired_pos = pos
+                self._retry_used = False
                 self._retry_at = None
                 self._retry_pos = None
                 self._retry_key = None
@@ -1011,12 +1078,13 @@ class InventoryHoverScanner:
             target: tuple[int, int] | None = None
             throttle_ok = (now - self._last_attempt_at + 1e-9) >= self.interval_sec
             if self._desired_pos is not None:
-                if throttle_ok:
+                if throttle_ok and self._may_send(self._desired_pos, now):
                     target = self._desired_pos
             elif (
                 self._retry_at is not None
                 and now + 1e-9 >= self._retry_at
                 and throttle_ok
+                and self._may_send(self._retry_pos or self._last_pos or pos, now)
             ):
                 target = self._retry_pos or self._last_pos
                 self._retry_at = None
@@ -1068,6 +1136,7 @@ class InventoryHoverScanner:
             # Entering a new cell: try once (even for a previously captured
             # cell, so an item swapped in place can refresh it).
             self._grid_cell = cell
+            self._retry_used = False
             self._grid_last_pos = pos
             self._desired_pos = center
             self._desired_key = key
@@ -1079,6 +1148,7 @@ class InventoryHoverScanner:
             last = self._grid_last_pos or pos
             if math.hypot(pos[0] - last[0], pos[1] - last[1]) > self.move_threshold_px:
                 self._grid_last_pos = pos
+                self._retry_used = False
                 self._desired_pos = center
                 self._desired_key = key
                 self._retry_at = None
@@ -1090,7 +1160,7 @@ class InventoryHoverScanner:
             target_key: str | None = None
             throttle_ok = (now - self._last_attempt_at + 1e-9) >= self.interval_sec
             if self._desired_pos is not None:
-                if throttle_ok:
+                if throttle_ok and self._may_send(self._desired_pos, now):
                     target = self._desired_pos
                     target_key = self._desired_key
                     self._desired_pos = None
@@ -1099,6 +1169,7 @@ class InventoryHoverScanner:
                 self._retry_at is not None
                 and now + 1e-9 >= self._retry_at
                 and throttle_ok
+                and self._may_send(self._retry_pos or center, now)
             ):
                 target = self._retry_pos or center
                 target_key = self._retry_key or key

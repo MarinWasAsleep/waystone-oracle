@@ -1145,7 +1145,7 @@ def test_extension_manifest_is_valid_mv3() -> None:
     manifest = json.loads(_read_extension_file("manifest.json"))
     assert manifest["manifest_version"] == 3
     assert manifest["name"] == "WaystoneOracle Discord Bridge"
-    assert manifest["version"] == "1.0.0"
+    assert manifest["version"] == "1.1.0"
     assert isinstance(manifest["description"], str) and manifest["description"].strip()
 
     scripts = manifest["content_scripts"]
@@ -1154,9 +1154,9 @@ def test_extension_manifest_is_valid_mv3() -> None:
     assert content_script["js"] == ["content.js"]
     assert content_script["run_at"] == "document_idle"
     assert set(content_script["matches"]) == {
-        "https://discord.com/channels/645607528297922560/*",
-        "https://ptb.discord.com/channels/645607528297922560/*",
-        "https://canary.discord.com/channels/645607528297922560/*",
+        "https://discord.com/*",
+        "https://ptb.discord.com/*",
+        "https://canary.discord.com/*",
     }
     assert set(manifest["host_permissions"]) >= {
         "http://127.0.0.1/*",

@@ -1893,6 +1893,78 @@ def _sort_key_for_estimate(
     return 0
 
 
+def threshold_filter_labels(config: Any) -> dict[str, str]:
+    """Price-band captions built from the configured thresholds (chaos)."""
+    raw = config.get("thresholds") if isinstance(config, dict) else None
+    raw = raw if isinstance(raw, dict) else {}
+
+    def _num(key: str, default: float) -> str:
+        try:
+            value = float(raw.get(key, default))
+        except (TypeError, ValueError):
+            value = default
+        if not math.isfinite(value) or value < 0:
+            value = default
+        return f"{value:g}"
+
+    gray = _num("tier_gray_max_chaos", 1.0)
+    blue = _num("tier_blue_max_chaos", 10.0)
+    gold = _num("tier_gold_min_chaos", 20.0)
+    return {
+        "GOLD": f"Or ({gold}c+)",
+        "GREEN": f"Vert ({blue}–{gold}c)",
+        "BLUE": f"Bleu ({gray}–{blue}c)",
+        "GRAY": f"Gris (<{gray}c)",
+        "hide_gray": f"Masquer <{gray}c",
+    }
+
+
+def format_price_note(
+    est: Any,
+    display_currency: str = "auto",
+    divine_to_chaos: float = 22.3,
+    exalted_to_chaos: float = 0.0556,
+) -> tuple[str, str] | None:
+    """(in-game price note, warning) from the quick-sell/market price, or None."""
+    if est is None or getattr(est, "price_tier", None) == PriceTier.UNKNOWN:
+        return None
+    amount = _finite_float(getattr(est, "quick_sell", None))
+    if amount is None or amount <= 0:
+        amount = _finite_float(getattr(est, "market_price", None))
+    if amount is None or amount <= 0:
+        return None
+    source = str(getattr(est, "currency", "") or "chaos").strip().lower()
+    target = str(display_currency or "auto").strip().lower()
+    if target not in ("chaos", "divine", "exalted"):
+        target = source
+    if target != source:
+        converted = convert_currency_amount(
+            amount, source, target, divine_to_chaos, exalted_to_chaos
+        )
+        if converted is None or converted <= 0:
+            target = source
+        else:
+            amount = converted
+    if target == "chaos" and amount < 1.0 and exalted_to_chaos > 0:
+        amount, target = amount / exalted_to_chaos, "exalted"
+    if amount >= 10:
+        text = str(int(round(amount)))
+    else:
+        digits = 2 if target == "divine" else 1
+        text = f"{amount:.{digits}f}".rstrip("0").rstrip(".")
+    if not text or float(text) <= 0:
+        return None
+    bound = str(getattr(est, "price_bound", "") or "")
+    warning = ""
+    if bound == "upper":
+        warning = "plafond seulement (≤) : prix non prouvé, vérifie en live"
+    elif bound == "lower":
+        warning = "plancher (≥) : l'objet peut valoir plus"
+    elif getattr(est, "unverified", False):
+        warning = "estimation à vérifier"
+    return f"~b/o {text} {target}", warning
+
+
 def sort_and_filter_indices(
     estimates: list[PriceEstimate],
     *,
@@ -2365,7 +2437,7 @@ def format_scan_banner(
             )
         if tab:
             return (
-                f"Onglet « {tab} » non analysé — lancez « Analyser l'onglet » "
+                f"Onglet « {tab} » non analysé — lancez « Analyser » "
                 "ou « Tout analyser »."
             )
         return "Aucune analyse en mémoire — analysez un onglet ou faites Ctrl+C sur une Waystone."
@@ -4064,8 +4136,9 @@ class WaystoneOracleApp:
         _make_label(
             s1,
             text=(
-                "L'application est 100 % lecture seule et conforme aux ToS : aucun "
-                "clic ni aucune touche n'est envoyé au jeu. Chaque prix combine un "
+                "L'application ne clique jamais et n'agit pas dans le jeu. Seule "
+                "exception : le survol d'inventaire (Windows, optionnel) envoie "
+                "Ctrl+Alt+C, le raccourci de copie du jeu. Chaque prix combine un "
                 "palier, une fourchette et un niveau de confiance."
             ),
         ).pack(fill=tk.X, pady=(0, 8))
@@ -5903,26 +5976,27 @@ class WaystoneOracleApp:
             sum_frame.add(btn)
             return btn
 
+        bands = threshold_filter_labels(getattr(self, "config", None))
         self.btn_filter_all = make_filter_btn(
             "Tout : 0", "#F8FAFC", lambda: self._set_filter_mode("all")
         )
         self.lbl_gold = make_filter_btn(
-            "Or (20c+) : 0", "#F59E0B", lambda: self._set_filter_mode("GOLD")
+            f"{bands['GOLD']} : 0", "#F59E0B", lambda: self._set_filter_mode("GOLD")
         )
         self.lbl_green = make_filter_btn(
-            "Vert (10–20c) : 0", "#22C55E", lambda: self._set_filter_mode("GREEN")
+            f"{bands['GREEN']} : 0", "#22C55E", lambda: self._set_filter_mode("GREEN")
         )
         self.lbl_blue = make_filter_btn(
-            "Bleu (1–10c) : 0", "#3B82F6", lambda: self._set_filter_mode("BLUE")
+            f"{bands['BLUE']} : 0", "#3B82F6", lambda: self._set_filter_mode("BLUE")
         )
         self.lbl_gray = make_filter_btn(
-            "Gris (<1c) : 0", "#94A3B8", lambda: self._set_filter_mode("GRAY")
+            f"{bands['GRAY']} : 0", "#94A3B8", lambda: self._set_filter_mode("GRAY")
         )
         self.lbl_unverified = make_filter_btn(
             "À vérifier : 0", "#FBBF24", lambda: self._set_filter_mode("unverified")
         )
         self.btn_hide_gray = make_filter_btn(
-            "Masquer <1c", "#94A3B8", lambda: self._set_filter_mode("hide_gray")
+            bands["hide_gray"], "#94A3B8", lambda: self._set_filter_mode("hide_gray")
         )
 
         sum_frame.add(
@@ -6090,6 +6164,10 @@ class WaystoneOracleApp:
         ysb.grid(row=0, column=1, sticky="ns")
         xsb.grid(row=1, column=0, sticky="ew")
         self.tree.bind("<<TreeviewSelect>>", self._on_select_row)
+        self.tree.bind("<Double-1>", self._on_tree_double_click)
+        self.tree.bind("<Return>", lambda _e: self._verify_selected_live())
+        self.tree.bind("<Button-3>", self._on_tree_context_menu)
+        self.tree.bind("<Control-Shift-C>", lambda _e: self._copy_price_note())
 
         # --- Right: Side Comparables Panel (vertically scrollable) ---
         right_holder = tk.Frame(paned, bg="#111827")
@@ -6166,6 +6244,22 @@ class WaystoneOracleApp:
                 cursor="hand2",
                 state=tk.DISABLED,
                 command=self._open_selected_trade_url,
+            )
+        )
+
+        self.btn_copy_note = detail_btns.add(
+            tk.Button(
+                detail_btns,
+                text="Copier la note de prix",
+                bg="#334155",
+                fg="#F8FAFC",
+                relief=tk.FLAT,
+                padx=10,
+                pady=4,
+                font=("Segoe UI", 9, "bold"),
+                cursor="hand2",
+                state=tk.DISABLED,
+                command=self._copy_price_note,
             )
         )
 
@@ -11185,6 +11279,13 @@ class WaystoneOracleApp:
         self.var_status.set(f"Vérification live ciblée : T{target_item.tier} ({target_item.stats.short_summary()})...")
         target_identity = item_identity(target_item)
         scanned_snapshot = list(getattr(self, "scanned_items", None) or [])
+        # The tab selector stays usable while verifying: results belong to the
+        # tab shown when verification started, not to the one shown at the end.
+        verify_tab = str(
+            getattr(self, "_active_tab", None)
+            or getattr(self, "_last_scan_tab", None)
+            or ""
+        ).strip()
         estimates_snapshot: dict[tuple[Any, ...], PriceEstimate] = {}
         for snapshot_est in list(getattr(self, "estimates", None) or []):
             try:
@@ -11232,7 +11333,18 @@ class WaystoneOracleApp:
                             e.item.x if e.item.x is not None else 999,
                         )
                     )
-                    self.ui_queue.put(("scan_done", refreshed))
+                    self.ui_queue.put(
+                        (
+                            "scan_done",
+                            {
+                                "tab": verify_tab,
+                                "estimates": refreshed,
+                                "items": scanned_snapshot,
+                            }
+                            if verify_tab
+                            else refreshed,
+                        )
+                    )
                 self.ui_queue.put(("detail_update", est))
                 try:
                     price_txt = self._display_price(est)
@@ -11323,13 +11435,20 @@ class WaystoneOracleApp:
                 # On Windows the clipboard sequence number changes on every
                 # write: while it is unchanged and we already know the last
                 # text, skip the expensive Tk clipboard_get() round-trip.
+                retry_read = False
                 if seq and seq == last_seq and last_text:
                     text = last_text
                 else:
                     try:
                         text = self.root.clipboard_get()
+                        self._clip_read_failures = 0
                     except tk.TclError:
                         text = ""
+                        # Another process may hold the clipboard lock: retry a
+                        # few polls before giving up on this sequence number.
+                        failures = getattr(self, "_clip_read_failures", 0) + 1
+                        self._clip_read_failures = failures
+                        retry_read = failures < 5
                 # A poll only counts as a fresh copy when the clipboard text
                 # changed or the Win32 clipboard sequence number advanced.
                 changed = bool(text) and (
@@ -11341,7 +11460,7 @@ class WaystoneOracleApp:
                 # retroactively on a later poll.
                 if text and text != last_text:
                     self._last_clipboard_text = text
-                if seq and seq != last_seq:
+                if seq and seq != last_seq and not retry_read:
                     self._last_clipboard_seq = seq
                 # Never consume an armed Ctrl+C against unchanged clipboard
                 # content: leave it armed so the next poll after the game has
@@ -12573,6 +12692,13 @@ class WaystoneOracleApp:
                 and bool(self.selected_estimate.trade_url)
             )
             self.btn_open_trade.configure(state=tk.NORMAL if trade_ok else tk.DISABLED)
+            copy_btn = getattr(self, "btn_copy_note", None)
+            if copy_btn is not None:
+                copy_btn.configure(
+                    state=tk.NORMAL
+                    if self.selected_estimate is not None
+                    else tk.DISABLED
+                )
         except tk.TclError:
             pass
 
@@ -12587,10 +12713,11 @@ class WaystoneOracleApp:
         counts_source = all_summary if all_summary is not None else summary
         counts = counts_source["counts"]
         self.btn_filter_all.configure(text=f"Tout : {counts_source['total']}")
-        self.lbl_gold.configure(text=f"Or (20c+) : {counts[PriceTier.GOLD]}")
-        self.lbl_green.configure(text=f"Vert (10–20c) : {counts[PriceTier.GREEN]}")
-        self.lbl_blue.configure(text=f"Bleu (1–10c) : {counts[PriceTier.BLUE]}")
-        self.lbl_gray.configure(text=f"Gris (<1c) : {counts[PriceTier.GRAY]}")
+        bands = threshold_filter_labels(getattr(self, "config", None))
+        self.lbl_gold.configure(text=f"{bands['GOLD']} : {counts[PriceTier.GOLD]}")
+        self.lbl_green.configure(text=f"{bands['GREEN']} : {counts[PriceTier.GREEN]}")
+        self.lbl_blue.configure(text=f"{bands['BLUE']} : {counts[PriceTier.BLUE]}")
+        self.lbl_gray.configure(text=f"{bands['GRAY']} : {counts[PriceTier.GRAY]}")
         self.lbl_unverified.configure(
             text=f"À vérifier : {counts_source['unverified']}"
         )
@@ -12639,7 +12766,7 @@ class WaystoneOracleApp:
             self._sort_desc = not self._sort_desc
         else:
             self._sort_column = column
-            self._sort_desc = False
+            self._sort_desc = column in ("price", "quick", "market")
         self._update_sort_heading_indicators()
         self._refresh_table_view(preserve_selection=True)
 
@@ -12647,7 +12774,7 @@ class WaystoneOracleApp:
         if not self.estimates:
             if self._active_tab:
                 return (
-                    f"Onglet « {self._active_tab} » non analysé — lancez « Analyser l'onglet » "
+                    f"Onglet « {self._active_tab} » non analysé — lancez « Analyser » "
                     "ou « Tout analyser »."
                 )
             return "Aucune Waystone dans cet onglet"
@@ -13020,6 +13147,54 @@ class WaystoneOracleApp:
             except tk.TclError:
                 pass
         self._update_action_buttons()
+
+    def _copy_price_note(self) -> None:
+        currency, div, exa = self._display_context()
+        result = format_price_note(self.selected_estimate, currency, div, exa)
+        if result is None:
+            self.var_status.set("Aucun prix à copier pour cette Waystone.")
+            return
+        note, warning = result
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(note)
+        except tk.TclError:
+            self.var_status.set("Copie impossible : presse-papiers occupé, réessaie.")
+            return
+        suffix = f" — attention, {warning}" if warning else ""
+        self.var_status.set(f"Note copiée : {note}{suffix}")
+
+    def _on_tree_double_click(self, event: Any) -> None:
+        # Headings keep their sort behaviour; only rows open trade2.
+        if self.tree.identify_row(event.y):
+            self._open_selected_trade_url()
+
+    def _on_tree_context_menu(self, event: Any) -> None:
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return
+        self.tree.selection_set(row)
+        self._on_select_row(None)
+        menu = tk.Menu(self.tree, tearoff=0)
+        menu.add_command(
+            label="Copier la note de prix",
+            accelerator="Ctrl+Maj+C",
+            command=self._copy_price_note,
+        )
+        menu.add_command(
+            label="Ouvrir sur trade2",
+            accelerator="Double-clic",
+            command=self._open_selected_trade_url,
+        )
+        menu.add_command(
+            label="Vérifier en live",
+            accelerator="Entrée",
+            command=self._verify_selected_live,
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
 
     def _open_selected_trade_url(self) -> None:
         if self.selected_estimate and self.selected_estimate.trade_url:

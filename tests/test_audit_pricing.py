@@ -416,7 +416,7 @@ def test_current_rates_supports_no_arg_fake_peek(tmp_path: Path) -> None:
 
 def test_stale_old_disk_rates_fall_back_to_manual_config(tmp_path: Path) -> None:
     now = [100_000.0]
-    yesterday = now[0] - 24 * 3600.0
+    yesterday = now[0] - 8 * 86400.0  # beyond the 7-day grace period
     stale = CurrencyRates(
         league=LEAGUE,
         divine_to_chaos=20.0,
@@ -475,8 +475,8 @@ def test_stale_old_disk_rates_fall_back_to_manual_config(tmp_path: Path) -> None
 
 
 def test_currency_properties_reject_stale_rates(tmp_path: Path) -> None:
-    now = [100_000.0]
-    old = now[0] - 24 * 3600.0
+    now = [1_000_000.0]
+    old = now[0] - 8 * 86400.0
     stale = CurrencyRates(
         league=LEAGUE,
         divine_to_chaos=20.0,
@@ -500,6 +500,26 @@ def test_currency_properties_reject_stale_rates(tmp_path: Path) -> None:
     pricer, _store, _now = _make_pricer(tmp_path, Client(), now=now)
     assert pricer.divine_to_chaos == pytest.approx(22.3)
     assert pricer.exalted_to_chaos == pytest.approx(0.0556)
+
+
+def test_recent_real_rate_beats_manual_default(tmp_path: Path) -> None:
+    now = [1_000_000.0]
+    old = now[0] - 24 * 3600.0
+    rates = CurrencyRates(
+        league=LEAGUE,
+        divine_to_chaos=20.0,
+        exalted_to_chaos=0.0526,
+        fetched_at=old,
+        source="cache",
+        divine_fetched_at=old,
+        exalted_fetched_at=old,
+        stale=True,
+    )
+    pricer, _store, _now = _make_pricer(tmp_path, _NoArgPeekClient(rates), now=now)
+    assert pricer.current_rates(LEAGUE) == (
+        pytest.approx(20.0),
+        pytest.approx(0.0526),
+    )
 
 
 def test_tier_and_weighted_helpers_tolerate_non_finite_values() -> None:

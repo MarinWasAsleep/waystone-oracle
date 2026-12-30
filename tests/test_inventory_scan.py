@@ -371,8 +371,11 @@ def test_throttle_interval_and_timeout_retry_on_movement() -> None:
     world.advance(sent_at + DEFAULT_COPY_TIMEOUT_SEC + 0.01 - world.time)
     scanner.tick()  # timeout here
     assert scanner.stats.timeouts == 1
-    # Because the cursor moved during the pending copy, retry immediately at
-    # the latest position (no need to wait for the idle retry).
+    # The cursor moved during the pending copy: wait out the late-copy guard so
+    # a slow answer cannot be attributed to the new position, then send there.
+    assert len(world.sent) == 3
+    world.advance(0.26)
+    scanner.tick()
     assert len(world.sent) == 4
     assert world.sent[3][1] == (460, 100)
     assert scanner.stats.waystones_captured == 2
@@ -747,7 +750,8 @@ def test_grid_timeout_retry_center_streak_and_last_capture() -> None:
     world.advance(DEFAULT_COPY_TIMEOUT_SEC + 0.01)
     scanner.tick()
     assert scanner.stats.timeouts >= 2
-    assert scanner.timeout_streak == 1
+    # A copy already worked: a silent slot is just empty, no warning streak.
+    assert scanner.timeout_streak == 0
     scanner.disable()
     assert scanner.timeout_streak == 0
     scanner.enable()

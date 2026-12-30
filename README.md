@@ -2,7 +2,9 @@
 
 Assistant desktop léger pour **trier et estimer rapidement les Waystones T15/T16 Corrupted** dans *Path of Exile 2 (v1.0 — Conquerors of Wraeclast)*. Fonctionne sous **Windows** et **Linux (CachyOS/Arch, X11/XWayland)** avec **Python 3.11+ et la bibliothèque standard uniquement** (Tkinter pour l'interface) : **aucune dépendance `pip`**.
 
-> **Lecture seule, conforme aux ToS GGG :** l'outil lit l'API publique trade2 et presse-papiers/écran, affiche des overlays visuels click-through et n'envoie jamais de clics, de touches ou d'actions au jeu. Il ne lit pas la mémoire du client.
+> **Lecture seule, conforme aux ToS GGG :** l'outil lit l'API publique trade2 et presse-papiers/écran, affiche des overlays visuels click-through et ne clique ni n'agit jamais à votre place. Il ne lit pas la mémoire du client.
+>
+> **Une exception, à connaître :** le « Survol d'inventaire » (Windows, désactivé tant que vous ne l'activez pas) envoie au jeu le raccourci de copie `Ctrl+Alt+C` quand la souris survole une case. C'est une touche injectée par un programme : GGG peut la considérer comme une automatisation. Ne l'activez que si vous acceptez ce risque.
 
 ## Vue d'ensemble
 
@@ -237,18 +239,28 @@ Exemple de configuration :
 
 > Cloudflare peut bloquer les IP de datacenter/VPN (`403/503`) ; l'usage de proxys pour contourner les limites de l'API trade reste sous votre responsabilité vis-à-vis des ToS GGG.
 
+## Nouveautés 1.4.0
+
+- **Limiteur de débit corrigé** : chaque requête n'est plus comptée deux fois et un ancien compteur élevé ne bloque plus les requêtes suivantes.
+- **Prix** : la « vente rapide » ne dépasse plus le prix marché ; un plancher prouvé « ≥ 1c » n'est plus classé Gris ; le dernier taux de change réel prime sur le taux manuel ; après un refus 401/403, l'endpoint exchange n'est retenté que 6 h plus tard.
+- **Stash** : les positions en cache expirent après 10 minutes (`stash_cache_ttl_minutes`) ; un scan incomplet est signalé.
+- **Interface** : « Copier la note de prix » (bouton, clic droit, `Ctrl+Maj+C`), tri des prix décroissant au premier clic, double-clic pour ouvrir trade2, `Entrée` pour vérifier en live.
+- **Fiabilité** : résultats d'une vérification live rattachés au bon onglet, survol d'inventaire, lecture de `config.json`, écrans à gauche ou au-dessus de l'écran principal, objets « Twice Corrupted », veille Discord.
+- **Extension Discord** : passée en 1.1.0, à recharger à la main dans le navigateur.
+- **Linux** : la mise à jour depuis 1.3.1 peut retirer le droit d'exécution du lanceur ; relancer `chmod +x launcher/waystone-oracle.sh`.
+
 ## Taux de change et devise d'affichage
 
 - Au démarrage (thread de fond ~1,5 s après le lancement) puis toutes les `currency_rates_ttl_minutes` (défaut 30 min), l'app interroge `POST /api/trade2/exchange/poe2/{league}` (sources officielles trade2 exchange) :
   - **Divine** : moyenne du meilleur **ask** liquide (`have: ["chaos"]`, `want: ["divine"]`, stock ≥ 50, dans ±50 % de la médiane) et du meilleur **bid** liquide (`have: ["divine"]`, `want: ["chaos"]`, dans ±50 % de l'ask). Exemple de marché courant : bid 20,6c / ask 24c → **22,3c**.
   - **Exalted** : sens `have: ["exalted"]`, `want: ["chaos"]` (combien d'Exalted pour 1 Chaos), offres saines dans ±50 % de la médiane, trades liquides à l'unité (1 chaos, stock ≥ 50), meilleur ask le plus bas, puis inverse : `exalted_to_chaos = 1 / ratio`. Exemple 1 chaos = 18 exalted → **0,0556c**.
 - Les taux courants sont affichés dans la barre « Taux (live) : 1 divine ≈ … · 1 exalted ≈ … » et persistés dans `cache/currency_rates.json` (réutilisé hors-ligne). Chaque jambe (Divine/Exalted) a sa propre fraîcheur et un backoff en cas d'échec (`currency_rates_retry_minutes`, défaut 7 min).
-- En cas d'échec réseau : cache même expiré, puis ratios de secours `divine_to_chaos_ratio` (22,3) et `exalted_to_chaos_ratio` (0,0556) de `config.json`. `auto_currency_rates: false` désactive l'appel réseau.
+- En cas d'échec réseau : le dernier taux réel reste utilisé jusqu'à 7 jours, puis les ratios de secours `divine_to_chaos_ratio` (22,3) et `exalted_to_chaos_ratio` (0,0556) de `config.json`. `auto_currency_rates: false` désactive l'appel réseau.
 - `display_currency` : `auto` (devise native de l'estimation), `chaos`, `divine` ou `exalted`. Le sélecteur « Affichage prix : » enregistre immédiatement le choix ; tableau, détail, overlay, toast et liste d'inventaire sont convertis avec les taux courants. Les calculs internes et bornes restent en chaos.
 
 ## Mise à jour GitHub
 
-- Version locale : fichier `VERSION` à la racine et `waystone_oracle/__init__.__version__` (actuellement **1.3.1**). Les deux doivent être incrémentés ensemble.
+- Version locale : fichier `VERSION` à la racine et `waystone_oracle/__init__.__version__` (actuellement **1.4.0**). Les deux doivent être incrémentés ensemble.
 - Bouton **`↻ MAJ`** dans la barre principale ; vérification automatique au démarrage si `check_updates_on_startup` est vrai (défaut), ~4 s après le lancement.
 - Dépôt configurable via `update_repo` (défaut `MarinWasAsleep/waystone-oracle`, format `owner/name` validé).
 - Vérification : lecture de `https://raw.githubusercontent.com/<repo>/main/VERSION` et comparaison numérique avec la version locale.

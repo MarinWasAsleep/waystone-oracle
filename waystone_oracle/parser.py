@@ -41,6 +41,7 @@ _REVIVES_RE = re.compile(
 )
 _RARITY_RE = re.compile(r"^\s*Rarity:\s*([A-Za-z]+)", re.IGNORECASE)
 _KNOWN_RARITIES = ("normal", "magic", "rare", "unique")
+_CORRUPTED_LINES = ("corrupted", "twice corrupted")
 
 
 def _parse_number(raw: object) -> float | None:
@@ -284,7 +285,8 @@ def is_waystone_clipboard_text(text: str) -> bool:
     lower = text.lower()
     return bool(
         "item class: waystones" in lower
-        or re.search(r"\b(?:waystone|map)\s*tier\s*[:=]", lower)
+        # "Map Tier" alone also matches PoE 1 maps: require the word "waystone".
+        or (re.search(r"\b(?:waystone|map)\s*tier\s*[:=]", lower) and "waystone" in lower)
         or re.search(r"waystone\s*\(\s*tier\b", lower) and "rarity:" in lower
     )
 
@@ -342,7 +344,7 @@ def parse_waystone_clipboard(text: str, max_res_brick_max: int = -6) -> Waystone
 
     for sec_idx, lines in enumerate(sections[1:], start=1):
         # Skip flavor/help text or item level / requirements-only sections
-        if len(lines) == 1 and lines[0].lower() == "corrupted":
+        if len(lines) == 1 and lines[0].lower() in _CORRUPTED_LINES:
             corrupted = True
             continue
         if all(ln.lower().startswith(("item level:", "can be used in a map device")) for ln in lines):
@@ -386,7 +388,7 @@ def parse_waystone_clipboard(text: str, max_res_brick_max: int = -6) -> Waystone
         # Otherwise collect mod lines (excluding descriptive tooltips & tags)
         for ln in lines:
             low = ln.lower()
-            if low == "corrupted":
+            if low in _CORRUPTED_LINES:
                 corrupted = True
                 continue
             if low.startswith((

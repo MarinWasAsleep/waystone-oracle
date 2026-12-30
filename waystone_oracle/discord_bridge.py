@@ -155,6 +155,17 @@ def validate_ingest_payload(payload: Any) -> tuple[dict[str, Any] | None, str | 
     return {"channel_id": channel_id, "initial": initial, "messages": messages}, None
 
 
+def _is_old_message(message_id: str) -> bool:
+    """``True`` si l'ID Discord (snowflake) date de plus de 10 minutes."""
+    if not message_id.isdigit():
+        return False
+    snowflake = int(message_id)
+    if snowflake < 10**17:  # trop court pour être un snowflake réel
+        return False
+    created = ((snowflake >> 22) + 1_420_070_400_000) / 1000.0
+    return time.time() - created > 600.0
+
+
 def format_bridge_status(running: bool, extension_connected: bool) -> str:
     """Résumé français court de l'état du pont pour l'interface."""
     if not running:
@@ -670,6 +681,9 @@ class DiscordBridgeServer:
                         changed = True
                     if baseline:
                         # Baseline : on enregistre l'historique sans notifier.
+                        continue
+                    if _is_old_message(message_id):
+                        # Remontée dans l'historique : ce n'est pas une nouvelle offre.
                         continue
                     deals = parse_discord_deals(
                         message["content"],

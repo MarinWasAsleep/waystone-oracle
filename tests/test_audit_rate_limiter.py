@@ -231,7 +231,7 @@ def test_shared_state_file_stale_save_preserves_other_instance_block(
         limiter_c.acquire("data", max_wait_seconds=1.0)
 
 
-def test_state_file_merge_keeps_higher_states_and_history_union(
+def test_state_file_merge_keeps_newest_states_and_history_union(
     tmp_path: Path,
 ) -> None:
     state_file = tmp_path / "rate_limit_state.json"
@@ -261,8 +261,9 @@ def test_state_file_merge_keeps_higher_states_and_history_union(
     )
     raw = json.loads(state_file.read_text(encoding="utf-8"))
     states = raw["states"]["search"]["Ip"][1]
-    assert states[0][0] >= 3
-    assert states[1][0] >= 2
+    # The newer server response wins: stale higher counts must not stick.
+    assert states[0][0] == 1
+    assert states[1][0] == 1
     assert raw["blocked_until"]["search"] >= 1100.0
     assert raw["route_blocked_until"] >= 1200.0
     assert 999.0 in raw["history"]["fetch"]

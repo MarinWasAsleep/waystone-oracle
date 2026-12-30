@@ -38,6 +38,7 @@
   };
 
   const MAX_QUEUE = 500;
+  const MAX_BATCH = 100;
   const MAX_SEEN_MEMORY = 5000;
   const MAX_CONTENT_CHARS = 8000;
   const SCAN_DEBOUNCE_MS = 400;
@@ -311,16 +312,25 @@
     if (flushing || pending.length === 0) return;
     flushing = true;
     try {
+      // Tout l'historique présent au premier envoi reste une baseline, même
+      // découpé en plusieurs lots.
+      let baselineLeft = initialSent ? 0 : pending.length;
       while (pending.length > 0) {
-        const batch = pending.slice(0, MAX_QUEUE);
         const initial = !initialSent;
+        const batch = pending.slice(
+          0,
+          initial && baselineLeft > 0 ? Math.min(MAX_BATCH, baselineLeft) : MAX_BATCH
+        );
         const ok = await sendIngest(batch, initial);
         if (!ok) return;
         const sentIds = new Set(batch.map((msg) => msg.id));
         for (let i = pending.length - 1; i >= 0; i--) {
           if (sentIds.has(pending[i].id)) pending.splice(i, 1);
         }
-        if (initial) initialSent = true;
+        if (initial) {
+          baselineLeft -= batch.length;
+          if (baselineLeft <= 0) initialSent = true;
+        }
       }
     } finally {
       flushing = false;

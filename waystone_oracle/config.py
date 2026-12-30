@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+import time
+import logging
 import math
 import os
 import sys
@@ -460,8 +462,9 @@ def normalize_config(raw: Any) -> dict[str, Any]:
     default_stash = DEFAULT_CONFIG["stash"]
     grid = str(stash.get("grid_type", default_stash["grid_type"])).strip()
     stash["grid_type"] = grid if grid in ("12x12", "24x24") else default_stash["grid_type"]
+    # Negative coordinates are valid on monitors left of / above the primary.
     for key in ("x", "y"):
-        stash[key] = _safe_int(stash.get(key), int(default_stash[key]), minimum=0)
+        stash[key] = _safe_int(stash.get(key), int(default_stash[key]))
     for key in ("width", "height"):
         stash[key] = _safe_int(stash.get(key), int(default_stash[key]), minimum=80)
     cfg["stash"] = stash
@@ -474,7 +477,7 @@ def normalize_config(raw: Any) -> dict[str, Any]:
     default_inv = DEFAULT_CONFIG["inventory_overlay"]
     for key in ("x", "y"):
         inventory_overlay[key] = _safe_int(
-            inventory_overlay.get(key), int(default_inv[key]), minimum=0
+            inventory_overlay.get(key), int(default_inv[key])
         )
     for key in ("width", "height"):
         inventory_overlay[key] = _safe_int(
@@ -543,9 +546,23 @@ def load_config(path: Path) -> dict[str, Any]:
         save_config(path, DEFAULT_CONFIG)
         return copy.deepcopy(DEFAULT_CONFIG)
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        # utf-8-sig: Notepad / PowerShell 5.1 prepend a BOM.
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
         return normalize_config(raw)
-    except (OSError, ValueError):
+    except OSError:
+        return copy.deepcopy(DEFAULT_CONFIG)
+    except ValueError as exc:
+        # Keep a copy before any later save_config overwrites the user's file.
+        backup = path.with_name(f"{path.name}.broken-{int(time.time())}")
+        try:
+            backup.write_bytes(path.read_bytes())
+        except OSError:
+            backup = None
+        logging.getLogger(__name__).warning(
+            "Configuration illisible (%s) : valeurs par défaut utilisées, copie : %s",
+            type(exc).__name__,
+            backup,
+        )
         return copy.deepcopy(DEFAULT_CONFIG)
 
 

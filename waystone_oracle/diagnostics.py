@@ -11,21 +11,18 @@ Cloudflare lets it through, the latency, and any rate-limit / proxy error.
 from __future__ import annotations
 
 import argparse
-import re
 import time
 from pathlib import Path
 
 from waystone_oracle.config import load_config
+from waystone_oracle.proxy_setup import mask_proxy
 from waystone_oracle.rate_limiter import EgressPool, build_egress_pool
 from waystone_oracle.trade_client import TRADE2_API_BASE, Trade2ApiError, Trade2Client
-
-_CRED_RE = re.compile(r"//[^/@]+@")
-
 
 def _mask_proxy(proxy: str | None) -> str:
     if not proxy:
         return "direct"
-    return _CRED_RE.sub("//***@", proxy)
+    return mask_proxy(proxy)
 
 
 def test_routes(app_dir: Path, timeout: float = 10.0) -> int:

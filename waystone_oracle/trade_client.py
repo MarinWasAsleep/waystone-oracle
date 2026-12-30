@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from waystone_oracle import __version__
 from waystone_oracle.models import BucketKey, ComparableListing, WaystoneItem
 from waystone_oracle.parser import MAJOR_BRICK_TEXTS, parse_trade_fetch_entry
 from waystone_oracle.rate_limiter import EgressPool, TradeRateLimiter, build_egress_pool
@@ -45,6 +46,10 @@ TRADE2_API_BASE = f"{TRADE2_BASE}/api/trade2"
 # Network / pool handling constants
 ROUTE_FAILURE_COOLDOWN_SECONDS = 300.0
 RATES_FAILURE_BACKOFF_SECONDS = 7 * 60.0
+# 401/403 on the exchange endpoint does not heal in a few minutes.
+RATES_AUTH_BACKOFF_SECONDS = 6 * 3600.0
+# A listing keeps its id when moved or repriced: cached stash positions expire.
+STASH_CACHE_TTL_MINUTES = 10.0
 RATES_CACHE_VERSION = 3
 STASH_ITEMS_CACHE_VERSION = 1
 
@@ -289,7 +294,14 @@ class Trade2Client:
 
     @property
     def user_agent(self) -> str:
-        return str(self.config.get("user_agent") or "WaystoneOracle/1.0.0 (contact: local-desktop-tool)")
+        configured = str(self.config.get("user_agent") or "")
+        # Old shipped defaults carried a hard-coded, wrong version number.
+        if not configured or (
+            configured.startswith("WaystoneOracle/")
+            and configured.endswith("(contact: local-desktop-tool)")
+        ):
+            return f"WaystoneOracle/{__version__} (contact: local-desktop-tool)"
+        return configured
 
     def _opener_for_proxy(self, proxy: str | None) -> urllib.request.OpenerDirector | None:
         if not proxy:
@@ -1057,10 +1069,6 @@ class Trade2Client:
         div_t = self._leg_timestamp(baseline, "divine") if div_ts is None else div_ts
         exa_t = self._leg_timestamp(baseline, "exalted") if exa_ts is None else exa_ts
         failed = failed_legs or set()
-        if "divine" in failed:
-            div_t = 0.0
-        if "exalted" in failed:
-            exa_t = 0.0
         any_ts = div_t > 0 or exa_t > 0
         if source is None:
             if baseline.source in ("auto", "cache") and any_ts:
@@ -1168,6 +1176,7 @@ class Trade2Client:
             exa = baseline_exa
             successes: set[str] = set()
             failures: set[str] = set()
+            auth_failures: set[str] = set()
             for leg in legs:
                 try:
                     if leg == "divine":
@@ -1176,8 +1185,10 @@ class Trade2Client:
                         new_val = float(self._fetch_exalted_chaos_rate(league))
                     if not (0 < new_val < 1e12):
                         raise Trade2ApiError(f"Taux {leg}/chaos invalide : {new_val}")
-                except Exception:
+                except Exception as exc:
                     failures.add(leg)
+                    if str(exc).startswith(("Erreur HTTP 401 ", "Erreur HTTP 403 ")):
+                        auth_failures.add(leg)
                     continue
                 successes.add(leg)
                 if leg == "divine":
@@ -1193,7 +1204,11 @@ class Trade2Client:
                 for leg in successes:
                     self._rates_backoff_until.pop((league, leg), None)
                 for leg in failures:
-                    self._rates_backoff_until[(league, leg)] = now_after + backoff
+                    self._rates_backoff_until[(league, leg)] = now_after + (
+                        max(backoff, RATES_AUTH_BACKOFF_SECONDS)
+                        if leg in auth_failures
+                        else backoff
+                    )
 
             if successes:
                 source = "auto"
@@ -2193,6 +2208,16 @@ class Trade2Client:
                         tab_entry.get("estimates"), tab_entry.get("saved_at", 0.0)
                     )
 
+    def _stash_entry_fresh(self, entry: dict[str, Any]) -> bool:
+        try:
+            ttl = float(
+                self.config.get("stash_cache_ttl_minutes", STASH_CACHE_TTL_MINUTES)
+            ) * 60.0
+            updated = float(entry.get("updated_at", 0.0))
+        except (TypeError, ValueError, OverflowError):
+            return False
+        return updated > 0 and time.time() - updated < ttl
+
     def _load_stash_items_cache(
         self, *, seed: bool = True
     ) -> dict[str, dict[str, Any]]:
@@ -2765,6 +2790,7 @@ class Trade2Client:
                 cached_item = (
                     cached_entry.get("item")
                     if isinstance(cached_entry, dict)
+                    and self._stash_entry_fresh(cached_entry)
                     else None
                 )
                 if isinstance(cached_item, WaystoneItem):
@@ -2804,6 +2830,19 @@ class Trade2Client:
             on_progress(
                 f"Limite de {int(max_items)} items atteinte : seuls {total_ids} Waystones "
                 "du stash sont analysés (le reste du stash n'est pas inclus dans ce scan)."
+            )
+
+        limit_reached = max_items > 0 and total_ids >= int(max_items)
+        if (
+            not truncated
+            and not limit_reached
+            and _root_total is not None
+            and _root_total > total_ids
+            and on_progress
+        ):
+            on_progress(
+                f"Attention : scan incomplet, {total_ids} item(s) trouvés sur "
+                f"~{_root_total} annoncés par trade2."
             )
 
         max_res_max = int(self.config.get("thresholds", {}).get("max_res_brick_max", -6))

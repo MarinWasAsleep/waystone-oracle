@@ -103,13 +103,13 @@ _ROUTE_BLOCK_KEYS = ("*", "__route__")
 _STATE_FILE_LOCKS: dict[str, threading.RLock] = {}
 _STATE_FILE_LOCKS_GUARD = threading.Lock()
 
-_PROXY_CRED_RE = re.compile(r"//[^/@]+@")
+_PROXY_CRED_RE = re.compile(r"^((?:[A-Za-z][A-Za-z0-9+.-]*://)?).*@")
 
 
 def _mask_proxy(proxy: str | None) -> str | None:
     if not proxy:
         return proxy
-    return _PROXY_CRED_RE.sub("//***@", proxy)
+    return _PROXY_CRED_RE.sub(r"\1***@", proxy)
 
 
 def _state_file_lock(path: Path) -> threading.RLock:
@@ -424,28 +424,28 @@ class TradeRateLimiter:
                     pol_states[rname] = (new_ts, aligned_new_states)
                     continue
                 old_ts, old_states = current
-                # Existing states are already aligned to current_rules.
-                merged_states: list[RateState] = []
-                for idx in range(max(len(old_states), len(aligned_new_states))):
-                    old_st = old_states[idx] if idx < len(old_states) else None
-                    new_st = (
-                        aligned_new_states[idx]
-                        if idx < len(aligned_new_states)
-                        else None
-                    )
-                    if old_st is None and new_st is not None:
-                        merged_states.append(new_st)
-                    elif new_st is None and old_st is not None:
-                        merged_states.append(old_st)
-                    elif old_st is not None and new_st is not None:
-                        merged_states.append(
+                # A server state is a point-in-time count that goes back down as
+                # the window rolls off: the newest response wins as a whole.
+                # Ratcheting field by field kept stale high counts forever.
+                if new_ts > old_ts:
+                    pol_states[rname] = (new_ts, aligned_new_states)
+                elif new_ts == old_ts:
+                    longest = max(len(old_states), len(aligned_new_states))
+                    pad = [RateState(0, 0, 0)] * longest
+                    pol_states[rname] = (
+                        old_ts,
+                        [
                             RateState(
-                                max(old_st.hits, new_st.hits),
-                                max(old_st.period, new_st.period),
-                                max(old_st.restricted, new_st.restricted),
+                                max(o.hits, n.hits),
+                                max(o.period, n.period),
+                                max(o.restricted, n.restricted),
                             )
-                        )
-                pol_states[rname] = (max(old_ts, new_ts), merged_states)
+                            for o, n in zip(
+                                [*old_states, *pad][:longest],
+                                [*aligned_new_states, *pad][:longest],
+                            )
+                        ],
+                    )
 
         for policy, until in snapshot["blocked_until"].items():
             if until > now:
@@ -684,11 +684,6 @@ class TradeRateLimiter:
 
         with self._lock:
             self._refresh_from_disk_locked(now)
-            # Anchor the most recent request timestamp to response time (conservative for server sliding window)
-            hist = self._history.setdefault(policy, deque())
-            if hist and hist[-1] < now:
-                hist[-1] = now
-
             rules_hdr = self._get_header_ci(headers, "X-Rate-Limit-Rules")
             rule_names = [r.strip() for r in (rules_hdr or "").split(",") if r.strip()]
             if not rule_names:

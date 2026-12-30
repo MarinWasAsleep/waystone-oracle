@@ -612,7 +612,8 @@ def test_near_comparable_listings_use_full_median_and_no_search_inflation(tmp_pa
     est = ests[0]
     # Weighted median over all 4 kNN sellers (destination=6.0c), BLUE, never GOLD.
     assert est.market_price == pytest.approx(6.0)
-    assert est.quick_sell == pytest.approx(7.0)
+    # A quick sale is never advertised above the market price.
+    assert est.quick_sell == pytest.approx(6.0)
     assert est.price_tier == PriceTier.BLUE
     assert est.unverified is False
     assert est.price_bound == ""
