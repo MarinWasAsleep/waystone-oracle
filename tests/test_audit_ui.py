@@ -628,10 +628,10 @@ def test_toast_quick_sell_approx_has_no_lower_bound_prefix() -> None:
         root.update_idletasks()
         assert toast.win is not None
         texts = _widget_texts(toast.win)
-        quick_line = next(t for t in texts if t.startswith("Vente rapide"))
-        assert "Vente rapide : 12c" in quick_line
-        assert "Vente rapide : ≥" not in quick_line
-        assert "Vente rapide : ≈" not in quick_line
+        quick_line = next(t for t in texts if t.startswith("À afficher"))
+        assert "À afficher : 12c" in quick_line
+        assert "À afficher : ≥" not in quick_line
+        assert "À afficher : ≈" not in quick_line
 
         lower_est = _make_est(
             item=_make_item(),
@@ -642,8 +642,8 @@ def test_toast_quick_sell_approx_has_no_lower_bound_prefix() -> None:
         toast.show_estimate(lower_est, duration_ms=1000)
         root.update_idletasks()
         texts = _widget_texts(toast.win)
-        quick_line = next(t for t in texts if t.startswith("Vente rapide"))
-        assert "Vente rapide : ≥12c" in quick_line
+        quick_line = next(t for t in texts if t.startswith("À afficher"))
+        assert "À afficher : ≥12c" in quick_line
     finally:
         root.destroy()
 

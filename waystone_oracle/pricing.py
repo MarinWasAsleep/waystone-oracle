@@ -603,7 +603,7 @@ def _price_line_text(
 ) -> str:
     price_txt = f"{prefix}{_fmt_c(market_c)}c" if prefix else f"{_fmt_c(market_c)}c"
     return (
-        f"Prix {price_txt} · vente rapide {_fmt_c(quick_sell_c)}c · "
+        f"Prix {price_txt} · à afficher {_fmt_c(quick_sell_c)}c · "
         f"fourchette {_fmt_c(low_c)}–{_fmt_c(high_c)}c"
     )
 
@@ -869,21 +869,62 @@ def deduplicate_by_seller(listings: list[ComparableListing]) -> list[ComparableL
     )
 
 
+# A price level is real once enough sellers ask within this factor of it.
+MAJORITY_BAND = 1.2
+MAJORITY_SHARE = 0.4
+# Fallback for spread-out markets: an ask under this share of the median is a lowball.
+LOWBALL_RATIO = 0.8
+
+
+def majority_floor(prices: list[float]) -> tuple[float, int]:
+    """(cheapest price that a real group of sellers holds, lowballs under it).
+
+    Takes one price per seller. A group is at least 3 sellers and 40 % of the
+    listings, so a few price fixers are skipped while a large cheap group is
+    the market. Never skips more than half of the sellers.
+    """
+    ordered = sorted(float(price) for price in prices)
+    need = max(3, math.ceil(MAJORITY_SHARE * len(ordered)))
+    for index, price in enumerate(ordered[: len(ordered) // 2 + 1]):
+        held = sum(1 for other in ordered[index:] if other <= price * MAJORITY_BAND)
+        if held >= need:
+            return price, index
+    limit = LOWBALL_RATIO * statistics.median(ordered)
+    skipped = sum(1 for price in ordered if price < limit)
+    return ordered[skipped], skipped
+
+
+def majority_price(prices: list[float]) -> tuple[float, float, int]:
+    """(price to list at, typical price of the majority, lowballs skipped)."""
+    floor, skipped = majority_floor(prices)
+    group = [float(q) for q in prices if floor <= float(q) <= floor * MAJORITY_BAND]
+    return just_under(floor), float(statistics.median(group)), skipped
+
+
+def just_under(price: float) -> float:
+    """The price to list at so that it sells before the majority."""
+    if price >= 5.0:
+        return price - max(1.0, float(int(price * 0.02)))
+    if price >= 2.0:
+        return price - 0.5
+    return price
+
+
 def compute_robust_prices(
     listings: list[ComparableListing],
 ) -> tuple[float | None, float | None, list[ComparableListing]]:
-    """Deduplicate by seller, skip #1 and #2, return (f3=#3, median=#3..#8, deduped)."""
+    """Return (price to list at, majority price, listings deduplicated by seller)."""
     deduped = deduplicate_by_seller(listings)
     if not deduped:
         return None, None, []
 
     if len(deduped) >= 3:
-        window = deduped[2:8]
-        quick_sell = float(window[0].price_amount)
-        market_price = float(statistics.median(float(x.price_amount) for x in window))
-        return quick_sell, market_price, deduped
+        quick_sell, typical, _skipped = majority_price(
+            [float(x.price_amount) for x in deduped]
+        )
+        return quick_sell, typical, deduped
 
-    # Fewer than 3 distinct sellers: F3 is undefined (None)
+    # Fewer than 3 distinct sellers: there is no majority to speak of (None)
     return None, None, deduped
 
 
@@ -1456,6 +1497,56 @@ class WaystonePricer:
             ),
         )
 
+    def _estimate_from_live_quote(
+        self,
+        item: WaystoneItem,
+        bounds: MonotonicBounds,
+        bucket: BucketKey,
+        trade_url: str,
+    ) -> PriceEstimate | None:
+        """The stored result of a recent live search for these exact stats."""
+        quote = self.store.get_exact_quote(bucket, max_age_sec=self.quote_ttl_sec)
+        if quote is None or quote.n_sellers < 3:
+            return None
+        quick_sell, typical = quote.f3_price_c, quote.median_price_c
+        if not quick_sell or not typical:
+            return None
+        minutes = max(0, int((self.clock() - quote.fetched_at) // 60))
+        detail = (
+            f"vérifié en ligne il y a {minutes} min ({quote.n_sellers} vendeurs)"
+        )
+        low_c, high_c = _safe_price_range(quick_sell, typical, typical)
+        explanation = _build_explanation(
+            CONFIDENCE_FIABLE,
+            detail,
+            _price_line_text(typical, quick_sell, low_c, high_c),
+            "Comparables : annonces en cours au moment de la vérification",
+            item,
+            self.thresholds,
+        )
+        return PriceEstimate(
+            item=item,
+            price_tier=self._best_effort_tier(typical),
+            currency="chaos",
+            quick_sell=quick_sell,
+            market_price=typical,
+            distinct_sellers=quote.n_sellers,
+            comparables=bounds.dominating_listings[:8],
+            bucket_key=bucket,
+            trade_url=quote.trade_url or trade_url,
+            reason=f"{CONFIDENCE_FIABLE} — {detail}",
+            from_cache=True,
+            is_forced_gold_peak=is_obvious_big_peak(item, self.thresholds),
+            unverified=False,
+            lower_bound_c=bounds.lower_c,
+            upper_bound_c=bounds.upper_c,
+            price_bound="",
+            confidence_level=CONFIDENCE_FIABLE,
+            price_range_low_c=low_c,
+            price_range_high_c=high_c,
+            explanation=explanation,
+        )
+
     def _estimate_from_model(
         self,
         item: WaystoneItem,
@@ -1474,6 +1565,11 @@ class WaystonePricer:
             if model.age_hours >= 1.0
             else "moins d'une heure"
         )
+        # Measured against an independent search, the local model often sits far
+        # under the majority for valuable Waystones: only a live check settles it.
+        check_online = model.price >= 5.0
+        if check_online and confidence == CONFIDENCE_FIABLE:
+            confidence = CONFIDENCE_A_CONFIRMER
         count = len(model.neighbours)
         detail = (
             f"{count} vendeurs aux stats les plus proches "
@@ -1500,7 +1596,7 @@ class WaystonePricer:
             reason=f"{confidence} — {detail}",
             from_cache=True,
             is_forced_gold_peak=is_obvious_big_peak(item, self.thresholds),
-            unverified=model.level != comparables_model.SURE,
+            unverified=check_online or model.level != comparables_model.SURE,
             lower_bound_c=bounds.lower_c,
             upper_bound_c=bounds.upper_c,
             price_bound="",
@@ -1911,6 +2007,12 @@ class WaystonePricer:
             listing_ttl_sec=self.listing_ttl_sec,
             min_sellers=self.min_sellers,
         )
+
+        # What the site showed for these exact stats within the quote TTL wins
+        # over any local estimate: a re-scan must not undo a live check.
+        checked = self._estimate_from_live_quote(item, bounds, site_key, trade_url)
+        if checked is not None:
+            return checked, False
 
         model = self._model_result(item, lg)
         if model is not None:
@@ -2597,11 +2699,8 @@ class WaystonePricer:
         direct_fallback: bool = False,
         total_matches: int | None = None,
     ) -> PriceEstimate:
-        """Live estimate, corrected by the model when the model is sure.
-
-        The site search only returns Waystones at least as good on every stat,
-        so its price leans high. The freshly fetched listings already feed the
-        model; the site figure stays visible for comparison.
+        """Live estimate. What is on sale right now wins over the local model,
+        which only steps in when fewer than 3 sellers are listed.
         """
         est = self._estimate_from_site_listings(
             item,
@@ -2612,7 +2711,8 @@ class WaystonePricer:
             direct_fallback=direct_fallback,
             total_matches=total_matches,
         )
-        if item.tier <= 14:
+        sellers = {_seller_key(x) for x in listings if x.tier == item.tier}
+        if item.tier <= 14 or len(sellers) >= 3:
             return est
         model = self._model_result(item, bucket.league or self._current_league())
         if model is None or model.level != comparables_model.SURE:
@@ -2824,6 +2924,11 @@ class WaystonePricer:
             median_c, quick_sell, dispersion, extreme = _weighted_price_center(
                 entries, weights, min_cluster=self.min_sellers
             )
+            lowballs = 0
+            if len(entries) >= 3:
+                quick_sell, median_c, lowballs = majority_price(
+                    [e[0] for e in entries]
+                )
             tier = self._best_effort_tier(median_c)
             reasonable = (
                 len(entries) >= self.min_sellers
@@ -2855,6 +2960,8 @@ class WaystonePricer:
             )
             if cluster_guard:
                 detail += " — grappe chère minoritaire écartée"
+            if lowballs:
+                detail += f" — {lowballs} annonce(s) bradée(s) ignorée(s)"
             explanation = _build_explanation(
                 confidence,
                 detail,
@@ -2897,6 +3004,11 @@ class WaystonePricer:
         median_c, quick_sell, dispersion, extreme = _weighted_price_center(
             verified_entries, weights, min_cluster=self.min_sellers
         )
+        lowballs = 0
+        if len(verified_entries) >= 3:
+            quick_sell, median_c, lowballs = majority_price(
+                [e[0] for e in verified_entries]
+            )
         tier = self._best_effort_tier(median_c)
         n_sellers = len(verified_entries)
         max_dispersion = _config_float(
@@ -2918,6 +3030,8 @@ class WaystonePricer:
             f"{n_sellers} vendeurs proches (écart {nearest:.2f}, "
             f"dispersion {dispersion * 100:.0f} %)"
         )
+        if lowballs:
+            detail += f" — {lowballs} annonce(s) bradée(s) ignorée(s)"
         explanation = _build_explanation(
             confidence,
             detail,

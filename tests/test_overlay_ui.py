@@ -642,7 +642,7 @@ def test_clipboard_toast_gold_and_gray_compact_no_bricks() -> None:
         assert "Vérif live via isp-2" in joined
         assert "Inconnu" not in joined
         assert "Prix inconnu" not in joined
-        assert "Vente rapide" in joined and "Marché" in joined
+        assert "À afficher" in joined and "Marché" in joined
         # No brick markers, raw reason, cache/seller jargon or raw stat paragraph.
         assert "[BRICK]" not in joined
         assert "brick" not in joined.lower()
@@ -1223,7 +1223,7 @@ def test_clipboard_toast_live_results_first_7_order_and_all_tiers() -> None:
             assert "Hidden8" not in joined and "999c" not in joined
             assert "Peu fiable" in joined
             assert "Vérif live via isp-2 · 2.3s" in joined
-            assert "Vente rapide" in joined and "Marché" in joined
+            assert "À afficher" in joined and "Marché" in joined
 
             ww, hh, x, y = _parse_geometry(win)
             sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
@@ -2584,7 +2584,7 @@ def test_clipboard_toast_confidence_range_and_explanation_bullets() -> None:
         bullets = [t for t in texts if t.startswith("• ")]
         assert bullets == ["• 8 vendeurs proches", "• Prix 15c · fourchette 11–19c"]
         assert "Troisième ligne ignorée" not in joined
-        assert "Vente rapide" in joined and "Marché" in joined
+        assert "À afficher" in joined and "Marché" in joined
         conf_labels = [
             w for w in _all_widgets(win)
             if isinstance(w, tk.Label) and str(w.cget("text")) == "Confiance : Fiable"
@@ -2619,7 +2619,7 @@ def test_clipboard_toast_confidence_range_and_explanation_bullets() -> None:
         low_joined = "\n".join(_widget_texts(win))
         assert "Peu fiable — estimation sur annonces réelles" in low_joined
         assert "Confiance :" not in low_joined
-        assert "Vente rapide" in low_joined and "Marché" in low_joined
+        assert "À afficher" in low_joined and "Marché" in low_joined
 
         # Bare legacy estimate without new confidence/range/explanation fields.
         legacy = SimpleNamespace(

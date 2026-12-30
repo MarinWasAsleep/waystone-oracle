@@ -2,7 +2,7 @@
 
 Assistant desktop léger pour **trier et estimer rapidement les Waystones T15/T16 Corrupted** dans *Path of Exile 2 (v1.0 — Conquerors of Wraeclast)*. Fonctionne sous **Windows** et **Linux (CachyOS/Arch, X11/XWayland)** avec **Python 3.11+ et la bibliothèque standard uniquement** (Tkinter pour l'interface) : **aucune dépendance `pip`**.
 
-> **Lecture seule, conforme aux ToS GGG :** l'outil lit l'API publique trade2 et presse-papiers/écran, affiche des overlays visuels click-through et ne clique ni n'agit jamais à votre place. Il ne lit pas la mémoire du client.
+> **Lecture seule :** l'outil lit l'API non documentée trade2 et presse-papiers/écran, affiche des overlays visuels click-through et ne clique jamais à votre place ; seul le scan d'inventaire par survol envoie Ctrl+Alt+C au jeu. Il ne lit pas la mémoire du client.
 >
 > **Une exception, à connaître :** le « Survol d'inventaire » (Windows, désactivé tant que vous ne l'activez pas) envoie au jeu le raccourci de copie `Ctrl+Alt+C` quand la souris survole une case. C'est une touche injectée par un programme : GGG peut la considérer comme une automatisation. Ne l'activez que si vous acceptez ce risque.
 
@@ -25,7 +25,7 @@ Assistant desktop léger pour **trier et estimer rapidement les Waystones T15/T1
 
 Au premier lancement (hors mode `--minimized`), tant que `setup_wizard_completed` vaut `false`, l'application ouvre un assistant interactif en **5 étapes** (fenêtre dimensionnée à l'écran, corps défilant). Il applique réellement la configuration saisie (ce n'est pas un simple guide consultatif) :
 
-1. **Bienvenue** : tri/pricing des Waystones T15/T16 Corrupted avant l'Ange (Merchant's Tab), aucun suivi de ventes, lecture seule conforme aux ToS, notions de palier, fourchette et niveau de confiance.
+1. **Bienvenue** : tri/pricing des Waystones T15/T16 Corrupted avant l'Ange (Merchant's Tab), aucun suivi de ventes, lecture seule, notions de palier, fourchette et niveau de confiance.
 2. **Compte & onglet** : saisie du compte PoE 2 et de l'onglet cible (prérempli avec le premier onglet configuré, sinon `temp_tab_name`, sinon `~price 1 mirror`). Le bouton **« Détecter mes onglets »** interroge l'API et remplit une liste déroulante des onglets publics détectés ; la validation (compte et onglet requis) et les erreurs s'affichent inline.
 3. **Connexion** : **mode direct** simple par défaut, ou ajout optionnel d'IP externes HTTP/HTTPS (une par ligne, formats de proxy habituels). Si des IP externes sont déjà configurées, elles sont conservées et affichées (aucune suppression forcée). Les erreurs de format sont affichées inline.
 4. **Overlay** : choix de la grille `12x12` ou `24x24`, avec la case **« Ouvrir le calibrateur d'overlay à la fin (recommandé) »** cochée par défaut.
@@ -100,23 +100,23 @@ L'URL du contexte « Recherche site » dans l'interface et le bouton **« Ouvrir
 
 ### Modèle de proximité (1.5.0)
 
-Dès que la base locale contient au moins **400 annonces** comparables (`model_min_listings`) de moins de **72 h** (`model_max_age_hours`), le prix vient des **8 vendeurs aux stats les plus proches**, qu'ils soient un peu meilleurs ou un peu moins bons (médiane pondérée par la distance, un vote par vendeur). La fourchette et la confiance découlent de l'écart à ces voisins et de leur désaccord. En dessous de ce volume, ou sans voisin proche, l'ancienne logique décrite ci-dessous s'applique. En vérification live, un modèle « Fiable » prime sur le prix de la recherche site, qui reste affiché pour comparaison. `comparables_model_enabled: false` désactive le modèle.
+Dès que la base locale contient au moins **400 annonces** comparables (`model_min_listings`) de moins de **72 h** (`model_max_age_hours`), le prix vient des **8 vendeurs aux stats les plus proches**, qu'ils soient un peu meilleurs ou un peu moins bons (médiane pondérée par la distance, un vote par vendeur). La fourchette et la confiance découlent de l'écart à ces voisins et de leur désaccord. En dessous de ce volume, ou sans voisin proche, l'ancienne logique décrite ci-dessous s'applique. Une vérification en ligne prime toujours sur ce modèle (dès 3 vendeurs, pendant 60 minutes). Une estimation locale de 5c ou plus est marquée « à vérifier ». `comparables_model_enabled: false` désactive le modèle.
 
-Mesure sur 2 425 annonces cachées à tour de rôle (les prix **demandés**, pas des ventes) :
+Mesure sur 2 519 annonces, **chaque recherche cachée en entier** (les prix **demandés**, pas des ventes ; les chiffres publiés en 1.5.0 étaient trop optimistes) :
 
 | | Sans modèle | Avec modèle |
 |---|---|---|
-| Erreur médiane | ×1,33 | ×1,00 |
-| Prix à ±25 % | 46 % | 75 % |
-| Bon palier de couleur | 78 % | 93 % |
-| « Fiable » à ±25 % | 69 % | 84 % |
+| Erreur médiane | ×2,25 | ×1,30 |
+| Prix à ±25 % | 26 % | 49 % |
+| Bon palier de couleur | 66 % | 87 % |
+| « Fiable » à ±25 % | 49 % | 72 % |
 
 Ces chiffres valent pour les données d'un instant donné (T15/T16 corrompues) ; pour les vôtres : `python -m waystone_oracle.backtest`.
 
 ### Modèle local et bornes monotones
 
 - SQLite (`cache/market.db`, tables `floor_quotes`, `listings`, `price_calibration`) stocke les planchers de requêtes et les annonces Instant Buyout.
-- **Borne basse `L`** : meilleur plancher F3 (`#3` vendeur distinct, médiane `#3..#8`) des requêtes `securable` en chaos satisfaites par l'item (`q ≤ item`).
+- **Borne basse `L`** : meilleur prix à afficher sous la majorité (voir « Prix conseillé ») des requêtes `securable` en chaos satisfaites par l'item (`q ≤ item`).
 - **Borne haute `U`** : prix du `min_distinct_sellers`-ième vendeur distinct (défaut 3) parmi les annonces fraîches qui dominent l'item sur les 5 stats.
 - **Élargissement selon l'âge** : marge de 5 % (données fraîches) à 20 % à l'âge du TTL, plafonnée à 30 % ; `L' = L × (1 − m)` et `U' = U × (1 + m)`. Des bornes incohérentes (`L > U`) sont signalées et écartées.
 - **Comparables kNN** : distance asymétrique sur les 5 stats, déduplication par vendeur, médiane pondérée, détection de dispersion extrême (`> 80 %` ou rapport `max/min > 4`) qui bascule vers un quantile prudent, et fourchette de prix par quantiles pondérés (repli ±35 %).
@@ -264,6 +264,16 @@ Exemple de configuration :
 - **Extension Discord** : passée en 1.1.0, à recharger à la main dans le navigateur.
 - **Linux** : la mise à jour depuis 1.3.1 peut retirer le droit d'exécution du lanceur ; relancer `chmod +x launcher/waystone-oracle.sh`.
 
+## Prix conseillé : juste sous la majorité (1.7.0)
+
+La vérification en ligne cherche les Waystones aux stats **au moins égales** aux vôtres, en achat instantané, et garde une annonce par vendeur.
+
+- Un prix compte quand **assez de vendeurs le tiennent** : au moins 3, et 40 % des annonces, à moins de 20 % d'écart. Les quelques annonces bradées sous ce groupe sont ignorées.
+- Si les prix sont trop étalés pour former un groupe, les annonces à moins de 80 % du prix médian sont ignorées.
+- La colonne **« À afficher »** (copiée dans la note) se place juste sous ce groupe : 2 % (1c minimum) à partir de 5c, 0,5c entre 2c et 5c. **« Prix »** est le prix typique du groupe.
+
+Sans vérification en ligne, le prix reste une estimation locale, souvent très loin du marché pour les objets chers : **vérifiez avant de vendre**.
+
 ## Interface 1.6.0
 
 - **Barre principale allégée** : onglet, Analyser, Tout analyser, overlay, Paramètres et **? Aide**. Les outils d'inventaire et les IP externes sont sous « Inventaire et outils ▾ ».
@@ -282,7 +292,7 @@ Exemple de configuration :
 
 ## Mise à jour GitHub
 
-- Version locale : fichier `VERSION` à la racine et `waystone_oracle/__init__.__version__` (actuellement **1.6.0**). Les deux doivent être incrémentés ensemble.
+- Version locale : fichier `VERSION` à la racine et `waystone_oracle/__init__.__version__` (actuellement **1.7.0**). Les deux doivent être incrémentés ensemble.
 - Bouton **`↻ MAJ`** dans la barre principale ; vérification automatique au démarrage si `check_updates_on_startup` est vrai (défaut), ~4 s après le lancement.
 - Dépôt configurable via `update_repo` (défaut `MarinWasAsleep/waystone-oracle`, format `owner/name` validé).
 - Vérification : lecture de `https://raw.githubusercontent.com/<repo>/main/VERSION` et comparaison numérique avec la version locale.

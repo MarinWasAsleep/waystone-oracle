@@ -164,7 +164,7 @@ def test_format_detail_fields_align_currency_and_keep_labels() -> None:
     assert fields["bounds"] == "[30c – 60c]"
     meta = fields["meta"]
     for label in (
-        "Vente rapide",
+        "À afficher",
         "Prix marché",
         "Fourchette : —",
         "Vendeurs",

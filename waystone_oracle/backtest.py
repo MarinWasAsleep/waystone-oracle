@@ -3,8 +3,9 @@
     python -m waystone_oracle.backtest
 
 Listings are hidden in groups, the real pricer estimates them from the others,
-and the estimate is compared with the price actually asked. Waystones sharing
-the same stats are always hidden together, so the pricer never sees a twin.
+and the estimate is compared with the price actually asked. The listings of one
+search are always hidden together: they sit at almost the same price, so keeping
+some of them would hand the pricer the answer.
 The database is only read; no network request is made.
 
 Asking prices are not sales: this measures agreement with the market's asks.
@@ -71,10 +72,11 @@ def run(
     if not rows:
         return []
     now = max(r["fetched_at"] for r in rows)
-    twins = sorted({(r["tier"], *(r[c] for c in _STAT_COLUMNS)) for r in rows})
-    random.Random(1).shuffle(twins)
-    fold_of = {key: index % FOLDS for index, key in enumerate(twins)}
-    fold = [fold_of[(r["tier"], *(r[c] for c in _STAT_COLUMNS))] for r in rows]
+    # One ingest stamps one time: rows sharing it come from the same search.
+    searches = sorted({round(r["fetched_at"], 1) for r in rows})
+    random.Random(1).shuffle(searches)
+    fold_of = {key: index % FOLDS for index, key in enumerate(searches)}
+    fold = [fold_of[round(r["fetched_at"], 1)] for r in rows]
 
     config = dict(DEFAULT_CONFIG)
     config.update(

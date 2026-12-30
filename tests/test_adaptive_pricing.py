@@ -2097,7 +2097,7 @@ def test_verified_close_estimate_fiable_range_and_explanation(tmp_path: Path) ->
     joined = "\n".join(est.explanation)
     assert "Confiance Fiable" in joined
     assert "Prix 15.0c" in joined
-    assert "vente rapide" in joined and "fourchette" in joined
+    assert "à afficher" in joined and "fourchette" in joined
     assert "Comparables : cache local (5 annonces fraîches)" in joined
     assert "Seuils d'acheteur atteints" in joined
     assert "Drop≥140" in joined and "IIR≥30" in joined and "Pack≥20" in joined

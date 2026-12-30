@@ -447,7 +447,7 @@ def format_totals_label(
         prefix = f"Total (seuil {sell_threshold_label(threshold)})"
     text = (
         f"{prefix} : {summary['total']} Waystone(s) · "
-        f"Vente rapide ≈ {summary['quick_total_text']} · "
+        f"À afficher ≈ {summary['quick_total_text']} · "
         f"Marché ≈ {summary['market_total_text']}"
     )
     if (
@@ -1625,7 +1625,7 @@ def estimate_row_values(
     divine_to_chaos: float = 120.0,
     exalted_to_chaos: float = 1.0,
 ) -> tuple[str, str, str, str, str, str]:
-    """Columns: Palier, Case, Waystone, Prix, Vente rapide, Stats."""
+    """Columns: Palier, Case, Waystone, Prix, À afficher, Stats."""
     pos = (
         f"({est.item.x},{est.item.y})"
         if est.item.x is not None and est.item.y is not None
@@ -1738,7 +1738,7 @@ def format_detail_fields(
         f"{est.item.stats.short_summary()}\n"
         f"Revives : {revives}  |  Vendeurs : {est.distinct_sellers}{source_tag}\n"
         f"{mods_line}"
-        f"\nVente rapide : {quick_txt}  |  Prix marché : {price_txt}\n"
+        f"\nÀ afficher : {quick_txt}  |  Prix marché : {price_txt}\n"
         f"Fourchette : {range_txt}\n"
         f"Plancher – plafond connus : {bounds_txt}\n"
         f"\nPourquoi ce prix :\n{explanation_txt}"
@@ -6051,7 +6051,7 @@ class WaystoneOracleApp:
         self.lbl_totals = bulk_frame.add(
             tk.Label(
                 bulk_frame,
-                text="Total : 0 Waystone(s) · Vente rapide ≈ 0c · Marché ≈ 0c",
+                text="Total : 0 Waystone(s) · À afficher ≈ 0c · Marché ≈ 0c",
                 bg="#0F172A",
                 fg="#E2E8F0",
                 font=("Segoe UI", 9, "bold"),
@@ -6161,7 +6161,7 @@ class WaystoneOracleApp:
             "pos": "Case",
             "ws_tier": "Tier",
             "price": "Prix",
-            "quick": "Vente rapide",
+            "quick": "À afficher",
             "stats": "Stats",
         }
         self.tree = ttk.Treeview(
@@ -6172,7 +6172,7 @@ class WaystoneOracleApp:
             ("pos", "Case", 52, tk.CENTER, 44),
             ("ws_tier", "Tier", 44, tk.CENTER, 36),
             ("price", "Prix", 66, tk.CENTER, 52),
-            ("quick", "Vente rapide", 92, tk.CENTER, 62),
+            ("quick", "À afficher", 92, tk.CENTER, 62),
             ("stats", "Stats", 300, tk.W, 140),
         ):
             self.tree.heading(cid, text=heading, command=lambda c=cid: self._on_sort_column(c))

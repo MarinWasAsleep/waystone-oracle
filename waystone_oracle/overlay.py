@@ -1,6 +1,6 @@
 """Windows transparent click-through stash overlay (WS_EX_TRANSPARENT), calibrator, and Ctrl+C toast.
 
-100% ToS-safe: read-only visual overlay, never sends inputs or interacts with PoE 2.
+Read-only visual overlay, never sends inputs or interacts with PoE 2.
 """
 
 from __future__ import annotations
@@ -3341,7 +3341,7 @@ class ClipboardToastWindow:
             )
         tk.Label(
             body,
-            text=f"Vente rapide : {qs}   ·   Marché : {mp}",
+            text=f"À afficher : {qs}   ·   Marché : {mp}",
             bg=card_bg,
             fg="#F8FAFC",
             font=("Segoe UI", -10),
