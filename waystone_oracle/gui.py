@@ -22,6 +22,7 @@ from typing import Any
 from waystone_oracle import __version__ as APP_VERSION
 from waystone_oracle import proxy_setup
 from waystone_oracle import updater
+from waystone_oracle import ui_theme
 from waystone_oracle.config import (
     is_windows_startup_enabled,
     load_config,
@@ -95,7 +96,7 @@ try:
 except ImportError:  # pragma: no cover - only before overlay calibration lands
     InventoryCalibrationWindow = None  # type: ignore[assignment,misc]
 from waystone_oracle.parser import is_waystone_clipboard_text, parse_waystone_clipboard
-from waystone_oracle.pricing import WaystonePricer
+from waystone_oracle.pricing import WaystonePricer, needs_online_check
 from waystone_oracle.rate_limiter import build_egress_pool, limiter_status_rows
 from waystone_oracle.scan_snapshot import load_scan_snapshot, save_scan_snapshot
 from waystone_oracle.tab_cache import (
@@ -1665,6 +1666,11 @@ def estimate_row_values(
     )
 
 
+def compact_stats(summary: str) -> str:
+    """Shorten "Eff +13% | IIR +23%" so all five stats fit in the table."""
+    return summary.replace(" | ", " · ").replace("+", "").replace("%", "")
+
+
 def format_detail_fields(
     est: PriceEstimate,
     display_currency: str = "auto",
@@ -1732,10 +1738,10 @@ def format_detail_fields(
         f"{est.item.stats.short_summary()}\n"
         f"Revives : {revives}  |  Vendeurs : {est.distinct_sellers}{source_tag}\n"
         f"{mods_line}"
-        f"Vente rapide : {quick_txt}  |  Prix marché : {price_txt}\n"
+        f"\nVente rapide : {quick_txt}  |  Prix marché : {price_txt}\n"
         f"Fourchette : {range_txt}\n"
-        f"Bornes : {bounds_txt}\n"
-        f"Pourquoi ce prix :\n{explanation_txt}"
+        f"Plancher – plafond connus : {bounds_txt}\n"
+        f"\nPourquoi ce prix :\n{explanation_txt}"
     )
     return {
         "price": price_txt,
@@ -2418,7 +2424,7 @@ def format_scan_banner(
     if finished and not restored and last_scan_at is not None:
         age_txt = format_scan_age(max(0.0, now - last_scan_at))
         if count > 0:
-            unv_txt = f"{unverified} peu fiable(s)" if unverified else "0 peu fiable"
+            unv_txt = f"{unverified} à vérifier" if unverified else "0 à vérifier"
             return (
                 f"✅ ANALYSE TERMINÉE — {count} Waystone(s){tab_txt} · "
                 f"il y a {age_txt} · {unv_txt}"
@@ -2427,13 +2433,13 @@ def format_scan_banner(
     if last_scan_at is None:
         if count > 0 and restored:
             unv_txt = (
-                f" · {unverified} peu fiable(s)"
+                f" · {unverified} à vérifier"
                 if unverified
-                else " · aucune estimation peu fiable"
+                else " · rien à vérifier"
             )
             return (
                 f"Analyse restaurée : {count} Waystone(s){tab_txt} · âge non daté"
-                f"{unv_txt} · snapshot non revérifié en live"
+                f"{unv_txt} · non revérifié en ligne"
             )
         if tab:
             return (
@@ -2442,9 +2448,9 @@ def format_scan_banner(
             )
         return "Aucune analyse en mémoire — analysez un onglet ou faites Ctrl+C sur une Waystone."
     age_txt = format_scan_age(max(0.0, now - last_scan_at))
-    unv_txt = f"{unverified} peu fiable(s)" if unverified else "0 peu fiable"
+    unv_txt = f"{unverified} à vérifier" if unverified else "0 à vérifier"
     prefix = "Analyse restaurée" if restored else "Dernière analyse"
-    restored_note = " · snapshot non revérifié en live" if restored else ""
+    restored_note = " · non revérifié en ligne" if restored else ""
     return (
         f"{prefix} : {count} Waystone(s){tab_txt} · il y a {age_txt} · "
         f"{unv_txt}{restored_note}"
@@ -2465,7 +2471,7 @@ def format_scan_completion_summary(tab: str, count: int, unverified: int) -> str
     prefix = f"Onglet « {clean_tab} »" if clean_tab else "Onglet"
     return (
         f"{prefix} : {count_i} Waystone(s) classée(s) "
-        f"({unverified_i} peu fiable(s))."
+        f"({unverified_i} à vérifier)."
     )
 
 
@@ -2507,10 +2513,10 @@ def format_restored_status(
 ) -> str:
     age_txt = format_scan_age(max(0.0, now - saved_at)) if saved_at > 0 else "âge non daté"
     tab_txt = f" — onglet « {tab} »" if tab else ""
-    unv_txt = f" · {unverified} peu fiable(s)" if unverified else ""
+    unv_txt = f" · {unverified} à vérifier" if unverified else ""
     return (
         f"Dernière analyse restaurée : {count} Waystones{tab_txt} · il y a {age_txt}"
-        f"{unv_txt} (snapshot non revérifié en live)."
+        f"{unv_txt} (non revérifié en ligne)."
     )
 
 
@@ -3242,6 +3248,8 @@ class WaystoneOracleApp:
         self._cal_window: CalibrationWindow | None = None
 
         self._build_ui()
+        ui_theme.dark_title_bar(self.root)
+        self._update_empty_state()
         self._apply_discord_watch_config()
         self._start_hotkey_watcher()
         if self._active_tab is None:
@@ -3767,7 +3775,7 @@ class WaystoneOracleApp:
         self._close_onboarding()
         status = (
             "Mode direct sans IP externe — vous pourrez en ajouter plus tard via "
-            "« ＋ IP externes » ou Paramètres."
+            "« Inventaire et outils › ＋ IP externes » ou Paramètres."
         )
         if not saved:
             status += " (enregistrement config échoué)"
@@ -3780,7 +3788,7 @@ class WaystoneOracleApp:
         self._close_onboarding()
         try:
             self.var_status.set(
-                "Configuration des IP externes reportée — utilisez « ＋ IP externes » "
+                "Configuration des IP externes reportée — utilisez « Inventaire et outils › ＋ IP externes » "
                 "ou Paramètres pour en ajouter plus tard."
             )
         except Exception:
@@ -4264,7 +4272,7 @@ class WaystoneOracleApp:
                     s3,
                     text=(
                         f"Détail : {route_summary}. Vous pourrez les modifier plus tard "
-                        "via « ＋ IP externes » ou Paramètres."
+                        "via « Inventaire et outils › ＋ IP externes » ou Paramètres."
                     ),
                     fg="#94A3B8",
                     font=("Segoe UI", 9),
@@ -5165,7 +5173,7 @@ class WaystoneOracleApp:
 
     def _set_rates_labels(self, rates: Any) -> None:
         if rates is None:
-            self.var_rates_text.set("Taux auto indisponibles (secours config).")
+            self.var_rates_text.set("Taux Divine/Exalted : valeurs par défaut (site indisponible)")
             return
         div = float(getattr(rates, "divine_to_chaos", 0.0) or 0.0)
         exa = float(getattr(rates, "exalted_to_chaos", 0.0) or 0.0)
@@ -5495,26 +5503,7 @@ class WaystoneOracleApp:
                 pass
 
     def _build_ui(self) -> None:
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("clam")
-        except Exception:
-            pass
-        style.configure(
-            "Treeview",
-            background="#111827",
-            foreground="#F8FAFC",
-            fieldbackground="#111827",
-            rowheight=24,
-            font=("Segoe UI", 9),
-        )
-        style.configure(
-            "Treeview.Heading",
-            background="#1E293B",
-            foreground="#E2E8F0",
-            font=("Segoe UI", 9, "bold"),
-        )
-        style.map("Treeview", background=[("selected", "#1D4ED8")])
+        ui_theme.apply(self.root)
 
         # --- Shared Tk state (technical fields live in the Settings dialog) ---
         raw_ratio = self.config.get("divine_to_chaos_ratio", 22.3)
@@ -5760,9 +5749,15 @@ class WaystoneOracleApp:
             )
         )
 
-        self.btn_proxy_manager = row1.add(
+        row_tools = FlowFrame(header, bg="#1E293B", hgap=6, vgap=6)
+        self.btn_tools = row1.add(
+            tk.Button(row1, text="Inventaire et outils ▾", command=self._toggle_tools)
+        )
+        self._row_tools = row_tools
+
+        self.btn_proxy_manager = row_tools.add(
             tk.Button(
-                row1,
+                row_tools,
                 text="＋ IP externes",
                 bg="#0F766E",
                 fg="#F0FDFA",
@@ -5805,9 +5800,9 @@ class WaystoneOracleApp:
             )
         )
 
-        self.btn_inventory_hover = row1.add(
+        self.btn_inventory_hover = row_tools.add(
             tk.Button(
-                row1,
+                row_tools,
                 text="Survol inventaire : OFF",
                 bg="#334155",
                 fg="#CBD5E1",
@@ -5820,9 +5815,9 @@ class WaystoneOracleApp:
             )
         )
 
-        self.btn_inventory_clear = row1.add(
+        self.btn_inventory_clear = row_tools.add(
             tk.Button(
-                row1,
+                row_tools,
                 text="Effacer inventaire",
                 bg="#1E293B",
                 fg="#94A3B8",
@@ -5835,9 +5830,9 @@ class WaystoneOracleApp:
             )
         )
 
-        self.btn_inventory_calibrate = row1.add(
+        self.btn_inventory_calibrate = row_tools.add(
             tk.Button(
-                row1,
+                row_tools,
                 text="Calibrer inventaire",
                 bg="#334155",
                 fg="#F8FAFC",
@@ -5850,9 +5845,9 @@ class WaystoneOracleApp:
             )
         )
 
-        self.btn_inventory_list = row1.add(
+        self.btn_inventory_list = row_tools.add(
             tk.Button(
-                row1,
+                row_tools,
                 text="Liste inventaire",
                 bg="#334155",
                 fg="#F8FAFC",
@@ -5865,10 +5860,10 @@ class WaystoneOracleApp:
             )
         )
 
-        self.btn_inventory_refine = row1.add(
+        self.btn_inventory_refine = row_tools.add(
             tk.Button(
-                row1,
-                text="Affiner les incertains",
+                row_tools,
+                text="Affiner l'inventaire",
                 bg="#B45309",
                 fg="#FEF3C7",
                 relief=tk.FLAT,
@@ -5880,13 +5875,34 @@ class WaystoneOracleApp:
             )
         )
 
+        self.btn_help = row1.add(
+            tk.Button(row1, text="? Aide", command=self._open_help)
+        )
+        ui_theme.style_button(self.btn_scan, "primary")
+        for button in (
+            self.btn_scan_all,
+            self.btn_overlay,
+            self.btn_tools,
+            self.btn_settings,
+            self.btn_help,
+            self.btn_update,
+            self.btn_proxy_manager,
+            self.btn_inventory_hover,
+            self.btn_inventory_clear,
+            self.btn_inventory_calibrate,
+            self.btn_inventory_list,
+            self.btn_inventory_refine,
+        ):
+            ui_theme.style_button(button)
+
         row2 = FlowFrame(header, bg="#1E293B", hgap=8, vgap=4)
-        row2.pack(fill=tk.X, pady=(6, 0))
+        row2.pack(fill=tk.X, pady=(8, 0))
+        self._row_options = row2
 
         row2.add(
             tk.Checkbutton(
                 row2,
-                text="Écoute Ctrl+C",
+                text="Estimer au Ctrl+C en jeu",
                 variable=self.var_clipboard,
                 bg="#1E293B",
                 fg="#E2E8F0",
@@ -5967,8 +5983,8 @@ class WaystoneOracleApp:
                 relief=tk.FLAT,
                 bd=0,
                 highlightthickness=0,
-                padx=4,
-                pady=0,
+                padx=10,
+                pady=4,
                 font=("Segoe UI", 9, "bold"),
                 cursor="hand2",
                 command=command,
@@ -6002,7 +6018,7 @@ class WaystoneOracleApp:
         sum_frame.add(
             tk.Label(
                 sum_frame,
-                text="Seuil de vente :",
+                text="Prix minimum :",
                 bg="#111827",
                 fg="#CBD5E1",
                 font=("Segoe UI", 9),
@@ -6022,9 +6038,9 @@ class WaystoneOracleApp:
         self.lbl_db_stats = sum_frame.add(
             tk.Label(
                 sum_frame,
-                text="Table locale : 0 quotes · 0 listings",
+                text="Annonces collectées : 0",
                 bg="#111827",
-                fg="#38BDF8",
+                fg=ui_theme.MUTED,
                 font=("Segoe UI", 9),
             )
         )
@@ -6081,6 +6097,20 @@ class WaystoneOracleApp:
             )
         )
 
+        self.btn_verify_uncertain = bulk_frame.add(
+            tk.Button(
+                bulk_frame,
+                text="Vérifier les incertains",
+                state=tk.DISABLED,
+                command=self._verify_uncertain,
+            )
+        )
+        ui_theme.style_button(self.btn_clear_selection)
+        ui_theme.style_button(self.btn_select_all)
+        ui_theme.style_button(self.btn_verify_uncertain)
+        for small in (self.btn_clear_selection, self.btn_select_all, self.btn_verify_uncertain):
+            small.configure(pady=3, padx=10)
+
         # --- Persistent scan/restored age banner ---
         banner_frame = tk.Frame(self.root, bg="#1E293B", padx=12, pady=4)
         banner_frame.pack(fill=tk.X, padx=12, pady=(4, 0))
@@ -6121,48 +6151,67 @@ class WaystoneOracleApp:
         paned.pack(fill=tk.BOTH, expand=True, padx=12, pady=10)
 
         left_frame = tk.Frame(paned, bg="#111827")
-        paned.add(left_frame, minsize=320)
+        paned.add(left_frame, minsize=320, width=730)
         left_frame.rowconfigure(0, weight=1)
         left_frame.columnconfigure(0, weight=1)
 
         cols = ("tier_badge", "pos", "ws_tier", "price", "quick", "stats")
         self._heading_labels: dict[str, str] = {
-            "tier_badge": "Palier",
+            "tier_badge": "Valeur",
             "pos": "Case",
-            "ws_tier": "Waystone",
+            "ws_tier": "Tier",
             "price": "Prix",
             "quick": "Vente rapide",
-            "stats": "Stats d'en-tête",
+            "stats": "Stats",
         }
         self.tree = ttk.Treeview(
             left_frame, columns=cols, show="headings", selectmode="extended"
         )
         for cid, heading, width, anchor, minwidth in (
-            ("tier_badge", "Palier", 158, tk.CENTER, 110),
+            ("tier_badge", "Valeur", 150, tk.W, 110),
             ("pos", "Case", 52, tk.CENTER, 44),
-            ("ws_tier", "Waystone", 68, tk.CENTER, 56),
-            ("price", "Prix", 70, tk.CENTER, 52),
-            ("quick", "Vente rapide", 82, tk.CENTER, 62),
-            ("stats", "Stats d'en-tête", 220, tk.W, 140),
+            ("ws_tier", "Tier", 44, tk.CENTER, 36),
+            ("price", "Prix", 66, tk.CENTER, 52),
+            ("quick", "Vente rapide", 92, tk.CENTER, 62),
+            ("stats", "Stats", 300, tk.W, 140),
         ):
             self.tree.heading(cid, text=heading, command=lambda c=cid: self._on_sort_column(c))
             self.tree.column(
-                cid, width=width, minwidth=minwidth, anchor=anchor, stretch=True
+                cid, width=width, minwidth=minwidth, anchor=anchor,
+                stretch=cid == "stats",
             )
 
         self.tree.tag_configure("GOLD", foreground="#FBBF24")
         self.tree.tag_configure("GREEN", foreground="#4ADE80")
         self.tree.tag_configure("UNKNOWN", foreground="#CBD5E1")
-        self.tree.tag_configure("BLUE", foreground="#60A5FA")
-        self.tree.tag_configure("GRAY", foreground="#9CA3AF")
-        self.tree.tag_configure("UNVERIFIED", background="#3A2E12")
+        self.tree.tag_configure("BLUE", foreground="#D5DCEA")
+        self.tree.tag_configure("GRAY", foreground="#7C879C")
+        self.tree.tag_configure("UNVERIFIED", background="#1A2133")
 
         ysb = ttk.Scrollbar(left_frame, orient=tk.VERTICAL, command=self.tree.yview)
         xsb = ttk.Scrollbar(left_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
-        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        self.tree.configure(
+            yscrollcommand=ysb.set, xscrollcommand=ui_theme.autohide_scrollbar(xsb)
+        )
         self.tree.grid(row=0, column=0, sticky="nsew")
         ysb.grid(row=0, column=1, sticky="ns")
         xsb.grid(row=1, column=0, sticky="ew")
+        tk.Label(
+            left_frame,
+            text="? = à vérifier avant de vendre  ·  ≈ approximation  ·  ≥ au moins  ·  c = Chaos Orb",
+            bg="#111827",
+            fg=ui_theme.MUTED,
+            font=("Segoe UI", 8),
+            anchor="w",
+        ).grid(row=2, column=0, columnspan=2, sticky="ew", padx=8, pady=4)
+        self.lbl_table_empty = tk.Label(
+            left_frame,
+            text=ui_theme.first_steps("x"),
+            bg=ui_theme.SURFACE,
+            fg=ui_theme.TEXT,
+            font=("Segoe UI", 11),
+            justify=tk.LEFT,
+        )
         self.tree.bind("<<TreeviewSelect>>", self._on_select_row)
         self.tree.bind("<Double-1>", self._on_tree_double_click)
         self.tree.bind("<Return>", lambda _e: self._verify_selected_live())
@@ -6193,7 +6242,7 @@ class WaystoneOracleApp:
             text="Sélectionnez une Waystone ou faites Ctrl+C en jeu",
             bg="#111827",
             fg="#F8FAFC",
-            font=("Segoe UI", 10, "bold"),
+            font=("Segoe UI", 14, "bold"),
             anchor="w",
             justify=tk.LEFT,
             wraplength=420,
@@ -6218,7 +6267,7 @@ class WaystoneOracleApp:
         self.btn_verify_live = detail_btns.add(
             tk.Button(
                 detail_btns,
-                text="Vérifier ce waystone en live",
+                text="Vérifier en ligne",
                 bg="#22C55E",
                 fg="#052E16",
                 relief=tk.FLAT,
@@ -6263,9 +6312,16 @@ class WaystoneOracleApp:
             )
         )
 
+        ui_theme.style_button(self.btn_copy_note)
+        ui_theme.style_button(self.btn_verify_live)
+        ui_theme.style_button(self.btn_open_trade)
+        for button in (self.btn_verify_live, self.btn_open_trade, self.btn_copy_note):
+            button.configure(font=("Segoe UI", 9, "bold"), padx=12, pady=6)
+        self.btn_copy_note.configure(fg=ui_theme.ACCENT, activeforeground=ui_theme.ACCENT)
+
         tk.Label(
             right_frame,
-            text="Offres dominantes en base locale (Instant Buyout, vendeurs distincts)",
+            text="Annonces comparables",
             bg="#111827",
             fg="#CBD5E1",
             font=("Segoe UI", 9, "bold"),
@@ -6283,12 +6339,12 @@ class WaystoneOracleApp:
         for cid, heading, width, minwidth in (
             ("price", "Prix", 64, 48),
             ("age", "Âge", 46, 34),
-            ("eff", "Eff%", 48, 36),
-            ("iir", "IIR%", 48, 36),
-            ("mrar", "MRar%", 54, 40),
-            ("pack", "Pack%", 52, 40),
-            ("drop", "Drop%", 54, 40),
-            ("rev", "Rev", 36, 30),
+            ("eff", "Eff", 48, 36),
+            ("iir", "IIR", 48, 36),
+            ("mrar", "MRar", 54, 40),
+            ("pack", "Pack", 52, 40),
+            ("drop", "Drop", 54, 40),
+            ("rev", "Revives", 58, 30),
         ):
             self.comp_tree.heading(cid, text=heading)
             self.comp_tree.column(
@@ -6297,7 +6353,8 @@ class WaystoneOracleApp:
         comp_ysb = ttk.Scrollbar(comp_wrap, orient=tk.VERTICAL, command=self.comp_tree.yview)
         comp_xsb = ttk.Scrollbar(comp_wrap, orient=tk.HORIZONTAL, command=self.comp_tree.xview)
         self.comp_tree.configure(
-            yscrollcommand=comp_ysb.set, xscrollcommand=comp_xsb.set
+            yscrollcommand=comp_ysb.set,
+            xscrollcommand=ui_theme.autohide_scrollbar(comp_xsb),
         )
         self.comp_tree.grid(row=0, column=0, sticky="nsew")
         comp_ysb.grid(row=0, column=1, sticky="ns")
@@ -6335,8 +6392,8 @@ class WaystoneOracleApp:
         )
         for cid, heading, width, anchor, minwidth in (
             ("time", "Heure", 58, tk.CENTER, 46),
-            ("tier", "Palier", 96, tk.CENTER, 72),
-            ("ws_tier", "WS", 38, tk.CENTER, 32),
+            ("tier", "Valeur", 96, tk.CENTER, 72),
+            ("ws_tier", "Tier", 38, tk.CENTER, 32),
             ("price", "Prix", 90, tk.E, 64),
         ):
             self.history_tree.heading(cid, text=heading)
@@ -6350,7 +6407,8 @@ class WaystoneOracleApp:
             hist_holder, orient=tk.HORIZONTAL, command=self.history_tree.xview
         )
         self.history_tree.configure(
-            yscrollcommand=hist_ysb.set, xscrollcommand=hist_xsb.set
+            yscrollcommand=hist_ysb.set,
+            xscrollcommand=ui_theme.autohide_scrollbar(hist_xsb),
         )
         self.history_tree.grid(row=0, column=0, sticky="nsew")
         hist_ysb.grid(row=0, column=1, sticky="ns")
@@ -8929,7 +8987,7 @@ class WaystoneOracleApp:
         )
         if not league:
             try:
-                self.lbl_db_stats.configure(text="Table locale : — (ligue non chargée)")
+                self.lbl_db_stats.configure(text="Annonces collectées : — (ligue non chargée)")
             except Exception:
                 pass
             return
@@ -8939,7 +8997,7 @@ class WaystoneOracleApp:
                 self.pricer.quote_ttl_sec,
                 self.pricer.listing_ttl_sec,
             )
-            self.lbl_db_stats.configure(text=f"Table locale : {q_cnt} quotes · {l_cnt} listings")
+            self.lbl_db_stats.configure(text=f"Annonces collectées : {l_cnt}")
         except Exception:
             pass
 
@@ -11117,8 +11175,19 @@ class WaystoneOracleApp:
                     stop_on_api_error=True,
                 )
                 unv = sum(1 for e in estimates if e.unverified)
+                summary = ui_theme.scan_summary(
+                    getattr(self.pricer, "last_scan_stats", None)
+                )
                 self.ui_queue.put(
-                    ("scan_done", {"tab": tab, "estimates": estimates, "items": items})
+                    (
+                        "scan_done",
+                        {
+                            "tab": tab,
+                            "estimates": estimates,
+                            "items": items,
+                            "summary": summary,
+                        },
+                    )
                 )
                 self.ui_queue.put(
                     (
@@ -11900,6 +11969,10 @@ class WaystoneOracleApp:
                 ).strip()
                 estimates = list(payload or [])
                 items = None
+            self._scan_summary = (
+                str(payload.get("summary") or "") if isinstance(payload, dict) else ""
+            )
+            self._last_banner_text = None
             auto_flag = self._auto_show_overlay_on_scan_done
             self._auto_show_overlay_on_scan_done = False
             was_explicit_scan = getattr(self, "_busy_action", None) == "scan"
@@ -12601,6 +12674,9 @@ class WaystoneOracleApp:
             unverified=unv,
             finished=finished,
         )
+        summary = getattr(self, "_scan_summary", "")
+        if summary and not in_progress and not restored:
+            text = f"{text}\n{summary}"
         if text != getattr(self, "_last_banner_text", None):
             self._last_banner_text = text
             try:
@@ -12635,6 +12711,7 @@ class WaystoneOracleApp:
             return
         busy = self._busy
         action = self._busy_action
+        self._update_uncertain_button()
         try:
             self.btn_scan.configure(
                 state=tk.DISABLED if busy else tk.NORMAL,
@@ -12673,7 +12750,7 @@ class WaystoneOracleApp:
             except tk.TclError:
                 pass
         try:
-            verify_label = "Vérifier ce waystone en live"
+            verify_label = "Vérifier en ligne"
             if busy and action == "verify":
                 self.btn_verify_live.configure(state=tk.DISABLED, text="Vérification...")
             else:
@@ -12738,7 +12815,7 @@ class WaystoneOracleApp:
         }
         for mode, btn in mapping.items():
             try:
-                btn.configure(bg="#1D4ED8" if self._filter_mode == mode else "#111827")
+                btn.configure(bg=ui_theme.SELECT if self._filter_mode == mode else "#111827")
             except tk.TclError:
                 pass
 
@@ -12819,6 +12896,8 @@ class WaystoneOracleApp:
             )
         else:
             display_summary = all_summary
+        self._update_empty_state()
+        self._update_uncertain_button()
         self._update_summary_labels(
             display_summary,
             all_summary=all_summary,
@@ -12842,7 +12921,8 @@ class WaystoneOracleApp:
         for idx in ordered:
             est = self.estimates[idx]
             iid = str(idx)
-            row_values[iid] = estimate_row_values(est, currency, div, exa)
+            values = estimate_row_values(est, currency, div, exa)
+            row_values[iid] = (*values[:-1], compact_stats(values[-1]))
             tags: tuple[str, ...] = (est.price_tier.value,)
             if estimate_needs_review(est):
                 tags = tags + ("UNVERIFIED",)
@@ -13064,7 +13144,9 @@ class WaystoneOracleApp:
     ) -> None:
         self.selected_estimate = None
         try:
-            self.lbl_detail_title.configure(text=title, fg="#94A3B8")
+            self.lbl_detail_title.configure(
+                text=title, fg="#94A3B8", font=("Segoe UI", 10)
+            )
             self.lbl_detail_meta.configure(text="")
         except tk.TclError:
             pass
@@ -13103,6 +13185,7 @@ class WaystoneOracleApp:
                 f"{price_part}"
             ),
             fg=est.price_tier.color_hex,
+            font=("Segoe UI", 14, "bold"),
         )
         self.lbl_detail_meta.configure(text=fields["meta"])
 
@@ -13147,6 +13230,129 @@ class WaystoneOracleApp:
             except tk.TclError:
                 pass
         self._update_action_buttons()
+
+    def _toggle_tools(self) -> None:
+        if self._row_tools.winfo_ismapped():
+            self._row_tools.pack_forget()
+            self.btn_tools.configure(text="Inventaire et outils ▾")
+        else:
+            self._row_tools.pack(fill=tk.X, pady=(8, 0), before=self._row_options)
+            self.btn_tools.configure(text="Inventaire et outils ▴")
+
+    def _open_help(self) -> None:
+        existing = getattr(self, "_help_window", None)
+        if existing is not None and existing.winfo_exists():
+            existing.lift()
+            return
+        window = tk.Toplevel(self.root, bg=ui_theme.SURFACE)
+        self._help_window = window
+        window.title("Aide — WaystoneOracle")
+        height = min(720, window.winfo_screenheight() - 120)
+        window.geometry(f"640x{height}")
+        ui_theme.dark_title_bar(window)
+        text = tk.Text(
+            window,
+            wrap=tk.WORD,
+            bg=ui_theme.SURFACE,
+            fg=ui_theme.TEXT,
+            relief=tk.FLAT,
+            highlightthickness=0,
+            padx=22,
+            pady=16,
+            font=("Segoe UI", 10),
+        )
+        scroll = ttk.Scrollbar(window, command=text.yview)
+        text.configure(yscrollcommand=scroll.set)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        text.pack(fill=tk.BOTH, expand=True)
+        text.tag_configure(
+            "title", font=("Segoe UI", 12, "bold"), foreground=ui_theme.ACCENT, spacing3=4
+        )
+        for title, body in ui_theme.HELP_SECTIONS:
+            text.insert(tk.END, f"{title}\n", "title")
+            text.insert(tk.END, f"{body}\n\n")
+        text.configure(state=tk.DISABLED)
+
+    def _update_uncertain_button(self) -> None:
+        button = getattr(self, "btn_verify_uncertain", None)
+        if button is None:
+            return
+        count = sum(1 for e in self.estimates if needs_online_check(e))
+        label = f"Vérifier les incertains ({count})" if count else "Vérifier les incertains"
+        try:
+            button.configure(
+                text=label,
+                state=tk.NORMAL if count and not self._busy else tk.DISABLED,
+            )
+        except tk.TclError:
+            pass
+
+    def _update_empty_state(self) -> None:
+        label = getattr(self, "lbl_table_empty", None)
+        if label is None:
+            return
+        try:
+            if self.estimates:
+                label.place_forget()
+            else:
+                label.configure(
+                    text=ui_theme.first_steps(
+                        str(self.config.get("account_name", "")).strip()
+                    )
+                )
+                label.place(relx=0.5, rely=0.45, anchor="center")
+        except tk.TclError:
+            pass
+
+    def _verify_uncertain(self) -> None:
+        """Check the next batch of uncertain Waystones of the current tab online."""
+        if self._busy:
+            return
+        current = list(self.estimates)
+        targets = [e.item for e in current if needs_online_check(e)]
+        if not targets:
+            return
+        tab = (self._last_scan_tab or self._active_tab or "").strip()
+        self._busy = True
+        self._busy_action = "scan"
+        self._clear_scan_completion_state(update_banner=False)
+        self._scan_summary = ""
+        self._update_action_buttons()
+        self._update_scan_banner()
+        self.var_status.set(f"Vérification en ligne de {len(targets)} Waystone(s)...")
+
+        def worker() -> None:
+            try:
+                checked = self.pricer.price_batch(
+                    targets,
+                    on_progress=lambda msg: self.ui_queue.put(("status", msg)),
+                    stop_on_api_error=True,
+                )
+                by_item = {id(e.item): e for e in checked}
+                merged = [by_item.get(id(e.item), e) for e in current]
+                stats = dict(getattr(self.pricer, "last_scan_stats", None) or {})
+                stats["total"] = len(merged)
+                stats["verified"] = sum(
+                    1 for e in merged if getattr(e, "live_results", None)
+                )
+                stats["uncertain"] = sum(1 for e in merged if needs_online_check(e))
+                self.ui_queue.put(
+                    (
+                        "scan_done",
+                        {
+                            "tab": tab,
+                            "estimates": merged,
+                            "items": [e.item for e in merged],
+                            "summary": ui_theme.scan_summary(stats),
+                        },
+                    )
+                )
+            except Exception as exc:
+                self.ui_queue.put(("error", str(exc)))
+            finally:
+                self.ui_queue.put(("idle", None))
+
+        threading.Thread(target=worker, daemon=True, name="VerifyUncertain").start()
 
     def _copy_price_note(self) -> None:
         currency, div, exa = self._display_context()

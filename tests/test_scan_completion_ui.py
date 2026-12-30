@@ -126,7 +126,7 @@ def test_format_scan_banner_finished_is_prominent() -> None:
     assert "3 Waystone(s)" in banner
     assert "onglet « ~price 1 »" in banner
     assert "il y a 15 min" in banner
-    assert "2 peu fiable(s)" in banner
+    assert "2 à vérifier" in banner
 
     reliable = format_scan_banner(
         in_progress=False,
@@ -139,7 +139,7 @@ def test_format_scan_banner_finished_is_prominent() -> None:
         finished=True,
     )
     assert reliable.startswith("✅ ANALYSE TERMINÉE")
-    assert "0 peu fiable" in reliable
+    assert "0 à vérifier" in reliable
     assert "il y a 45s" in reliable
 
     empty = format_scan_banner(
@@ -175,7 +175,7 @@ def test_format_scan_banner_default_keeps_legacy_strings() -> None:
     assert legacy.startswith("Dernière analyse")
     assert "4 Waystone(s)" in legacy
     assert "il y a 30s" in legacy
-    assert "0 peu fiable" in legacy
+    assert "0 à vérifier" in legacy
 
     progressed = format_scan_banner(
         in_progress=True,
@@ -218,12 +218,12 @@ def test_format_scan_banner_default_keeps_legacy_strings() -> None:
 def test_completion_summary_helpers() -> None:
     assert (
         format_scan_completion_summary("~price 1", 5, 2)
-        == "Onglet « ~price 1 » : 5 Waystone(s) classée(s) (2 peu fiable(s))."
+        == "Onglet « ~price 1 » : 5 Waystone(s) classée(s) (2 à vérifier)."
     )
     zero = format_scan_completion_summary("~price 1", 0, 0)
     assert "~price 1" in zero
     assert "0 Waystone(s)" in zero
-    assert "(0 peu fiable(s))" in zero
+    assert "(0 à vérifier)" in zero
     no_tab = format_scan_completion_summary("", 0, 0)
     assert "«  »" not in no_tab
     assert "0 Waystone(s)" in no_tab
@@ -257,7 +257,7 @@ def test_single_tab_notification_sets_banner_title_status_and_toast() -> None:
     assert "WaystoneOracle Test" in app.root.title()
     assert app.var_scan_banner.value.startswith("✅ ANALYSE TERMINÉE")
     assert "3 Waystone(s)" in app.var_scan_banner.value
-    assert "2 peu fiable(s)" in app.var_scan_banner.value
+    assert "2 à vérifier" in app.var_scan_banner.value
     assert app._banner_frame.options["bg"] == "#14532D"
     assert app._lbl_scan_banner.options["bg"] == "#14532D"
     assert app._lbl_scan_banner.options["fg"] == "#DCFCE7"
@@ -327,7 +327,7 @@ def test_update_scan_banner_direct_green_and_in_progress_styles() -> None:
     app._scan_completion_at = 2.0
     app._update_scan_banner()
     assert app.var_scan_banner.value.startswith("✅ ANALYSE TERMINÉE")
-    assert "1 peu fiable(s)" in app.var_scan_banner.value
+    assert "1 à vérifier" in app.var_scan_banner.value
     assert app._lbl_scan_banner.options["fg"] == "#DCFCE7"
     assert app._banner_frame.options["bg"] == "#14532D"
 

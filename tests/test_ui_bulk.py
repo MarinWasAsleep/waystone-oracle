@@ -424,8 +424,8 @@ def test_scan_age_banner_and_restored_status() -> None:
     assert "Analyse restaurée" in restored
     assert "il y a 2 min" in restored
     assert "onglet « ~price 1 »" in restored
-    assert "1 peu fiable" in restored
-    assert "non revérifié en live" in restored
+    assert "1 à vérifier" in restored
+    assert "non revérifié en ligne" in restored
 
     fresh = format_scan_banner(
         in_progress=False,
@@ -438,12 +438,12 @@ def test_scan_age_banner_and_restored_status() -> None:
     )
     assert "Dernière analyse" in fresh
     assert "il y a 30s" in fresh
-    assert "0 peu fiable" in fresh
+    assert "0 à vérifier" in fresh
 
     status = format_restored_status(3, "~price 1", now - 120.0, now, 1)
     assert "Dernière analyse restaurée" in status
     assert "il y a 2 min" in status
-    assert "non revérifié en live" in status
+    assert "non revérifié en ligne" in status
 
 
 def test_rescale_stash_for_screen_is_uniform_and_clamped() -> None:

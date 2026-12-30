@@ -264,6 +264,13 @@ Exemple de configuration :
 - **Extension Discord** : passée en 1.1.0, à recharger à la main dans le navigateur.
 - **Linux** : la mise à jour depuis 1.3.1 peut retirer le droit d'exécution du lanceur ; relancer `chmod +x launcher/waystone-oracle.sh`.
 
+## Interface 1.6.0
+
+- **Barre principale allégée** : onglet, Analyser, Tout analyser, overlay, Paramètres et **? Aide**. Les outils d'inventaire et les IP externes sont sous « Inventaire et outils ▾ ».
+- **Premier lancement** : la liste vide indique les étapes, une légende explique `?`, `≈`, `≥` et `c`, et « ? Aide » détaille les prix, la confiance et les raccourcis.
+- **Fin d'analyse honnête** : le bandeau dit combien de Waystones ont été vérifiées en ligne, combien viennent des annonces déjà collectées et pourquoi la vérification s'est arrêtée.
+- **« Vérifier les incertains »** : vérifie le lot suivant de l'onglet affiché.
+
 ## Taux de change et devise d'affichage
 
 - Au démarrage (thread de fond ~1,5 s après le lancement) puis toutes les `currency_rates_ttl_minutes` (défaut 30 min), l'app interroge `POST /api/trade2/exchange/poe2/{league}` (sources officielles trade2 exchange) :
@@ -275,7 +282,7 @@ Exemple de configuration :
 
 ## Mise à jour GitHub
 
-- Version locale : fichier `VERSION` à la racine et `waystone_oracle/__init__.__version__` (actuellement **1.5.0**). Les deux doivent être incrémentés ensemble.
+- Version locale : fichier `VERSION` à la racine et `waystone_oracle/__init__.__version__` (actuellement **1.6.0**). Les deux doivent être incrémentés ensemble.
 - Bouton **`↻ MAJ`** dans la barre principale ; vérification automatique au démarrage si `check_updates_on_startup` est vrai (défaut), ~4 s après le lancement.
 - Dépôt configurable via `update_repo` (défaut `MarinWasAsleep/waystone-oracle`, format `owner/name` validé).
 - Vérification : lecture de `https://raw.githubusercontent.com/<repo>/main/VERSION` et comparaison numérique avec la version locale.

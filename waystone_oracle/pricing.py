@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import re
 import statistics
 import threading
 import time
@@ -922,6 +923,26 @@ def item_satisfies_anchor(item: WaystoneItem, anchor: BucketKey) -> bool:
     return all(q_vec[i] <= i_vec[i] for i in range(5))
 
 
+def _blocked_reason(exc: BaseException) -> str:
+    """Plain-language cause of an interrupted online check."""
+    match = re.search(r"(?:blocked|wait):(\d+)", str(exc))
+    if match:
+        minutes = max(1, math.ceil(int(match.group(1)) / 60))
+        return f"trop de requêtes, réessayez dans environ {minutes} min."
+    if _is_global_rate_limit_error(exc):
+        return "le site limite le nombre de requêtes, réessayez dans 10 minutes."
+    return "le site n'a pas répondu."
+
+
+def needs_online_check(est: Any) -> bool:
+    """Uncertain and not searched online yet (each batch moves on to new ones)."""
+    if not getattr(est, "unverified", False):
+        return False
+    if getattr(est, "live_results", None):
+        return False
+    return "vérif live" not in str(getattr(est, "reason", "") or "")
+
+
 class WaystonePricer:
     """V2 Pricer backed by SQLite MarketStore, monotonic bounds [L, U], and cascade budget."""
 
@@ -1524,7 +1545,7 @@ class WaystonePricer:
                 f"Comparables : cache local ({len(entries)} annonces fraîches)"
             )
         detail = (
-            f"{len(entries)} vendeurs, d={nearest:.2f}, "
+            f"{len(entries)} vendeurs, écart {nearest:.2f}, "
             f"dispersion {dispersion * 100:.0f} %"
         )
         explanation = _build_explanation(
@@ -1706,7 +1727,7 @@ class WaystonePricer:
             verified_entries, median_c, p_low=0.2, p_high=0.8, fallback_pct=0.35
         )
         detail = (
-            f"{n_sellers} vendeurs proches (d={nearest:.2f}, "
+            f"{n_sellers} vendeurs proches (écart {nearest:.2f}, "
             f"dispersion {dispersion * 100:.0f} %)"
         )
         if low_cache_suspect:
@@ -1732,7 +1753,7 @@ class WaystonePricer:
                 trade_url=trade_url,
                 reason=(
                     f"Comparables proches ({n_sellers} vendeurs, "
-                    f"d={nearest:.2f}, méd={median_c:.1f}c)"
+                    f"écart {nearest:.2f}, méd={median_c:.1f}c)"
                 ),
                 from_cache=True,
                 is_forced_gold_peak=is_obvious_big_peak(item, self.thresholds),
@@ -2087,12 +2108,12 @@ class WaystonePricer:
             if partition == "relaxed":
                 detail = (
                     f"comparables relâchés (même palier, {len(entries)} vendeurs, "
-                    f"d={nearest:.2f}, méd={median_c:.1f}c)"
+                    f"écart {nearest:.2f}, méd={median_c:.1f}c)"
                 )
             else:
                 detail = (
                     f"comparables éloignés/insuffisants ({len(entries)} vendeurs, "
-                    f"d={nearest:.2f}, {weak_info.get('within', 0)}/{self.min_sellers} proches, "
+                    f"écart {nearest:.2f}, {weak_info.get('within', 0)}/{self.min_sellers} proches, "
                     f"méd={median_c:.1f}c)"
                 )
             if bounds.inconsistent:
@@ -2830,7 +2851,7 @@ class WaystonePricer:
             detail = (
                 f"annonces live insuffisantes/éloignées "
                 f"({len(entries)} vendeurs live, {len(within)}/{self.min_sellers} "
-                f"proches, d={nearest:.2f}, dispersion {dispersion * 100:.0f} %)"
+                f"proches, écart {nearest:.2f}, dispersion {dispersion * 100:.0f} %)"
             )
             if cluster_guard:
                 detail += " — grappe chère minoritaire écartée"
@@ -2855,7 +2876,7 @@ class WaystonePricer:
                 reason=(
                     f"{confidence} — annonces live insuffisantes/éloignées "
                     f"({len(entries)} vendeur(s) live, {len(within)}/{self.min_sellers} "
-                    f"proches, d={nearest:.2f}, méd={median_c:.1f}c){route_suffix}"
+                    f"proches, écart {nearest:.2f}, méd={median_c:.1f}c){route_suffix}"
                 ),
                 from_cache=False,
                 is_forced_gold_peak=is_obvious_big_peak(item, self.thresholds),
@@ -2894,7 +2915,7 @@ class WaystonePricer:
             verified_entries, median_c, p_low=0.2, p_high=0.8, fallback_pct=0.35
         )
         detail = (
-            f"{n_sellers} vendeurs proches (d={nearest:.2f}, "
+            f"{n_sellers} vendeurs proches (écart {nearest:.2f}, "
             f"dispersion {dispersion * 100:.0f} %)"
         )
         explanation = _build_explanation(
@@ -2917,7 +2938,7 @@ class WaystonePricer:
             trade_url=trade_url,
             reason=(
                 f"Vérification live : comparables proches ({n_sellers} vendeurs, "
-                f"d={nearest:.2f}, méd={median_c:.1f}c){route_suffix}"
+                f"écart {nearest:.2f}, méd={median_c:.1f}c){route_suffix}"
             ),
             from_cache=False,
             is_forced_gold_peak=is_obvious_big_peak(item, self.thresholds),
@@ -3561,6 +3582,7 @@ class WaystonePricer:
         searches_used = 0
         tried_keys: set[str] = set()
         wave_index = 0
+        blocked = ""
 
         while uncertain and searches_used < search_cap:
             estimates_by_item = {id(est.item): est for est in estimates}
@@ -3629,6 +3651,7 @@ class WaystonePricer:
                             raise wave_error
             except Exception as exc:
                 if _is_global_rate_limit_error(exc):
+                    blocked = _blocked_reason(exc)
                     if on_progress:
                         on_progress(
                             f"Mode local conservé (API indisponible : {exc})"
@@ -3652,6 +3675,7 @@ class WaystonePricer:
                 on_update(estimates)
 
             if deferred_wave_error is not None:
+                blocked = _blocked_reason(deferred_wave_error)
                 if on_progress:
                     on_progress(
                         "Mode local conservé (API indisponible : "
@@ -3661,6 +3685,13 @@ class WaystonePricer:
                     raise deferred_wave_error
                 break
 
+        self.last_scan_stats = {
+            "total": len(estimates),
+            "verified": len(live_item_estimates),
+            "uncertain": sum(1 for e in estimates if needs_online_check(e)),
+            "searches": searches_used,
+            "blocked": blocked,
+        }
         return estimates
 
     def _warm_job_max_wait_seconds(self) -> float:

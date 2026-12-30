@@ -132,10 +132,10 @@ def test_is_newer_version() -> None:
 
 
 def test_version_files_and_local_version(tmp_path: Path) -> None:
-    assert (ROOT / VERSION_FILE).read_bytes() == b"1.5.0\n"
-    assert package_version == "1.5.0"
-    assert get_local_version() == "1.5.0"
-    assert get_local_version(ROOT) == "1.5.0"
+    assert (ROOT / VERSION_FILE).read_bytes() == b"1.6.0\n"
+    assert package_version == "1.6.0"
+    assert get_local_version() == "1.6.0"
+    assert get_local_version(ROOT) == "1.6.0"
 
     (tmp_path / "VERSION").write_text("v1.3.0-beta\n", encoding="utf-8")
     assert get_local_version(tmp_path) == "v1.3.0-beta"
